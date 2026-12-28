@@ -47,7 +47,7 @@ mfga-font-builder/
 
 ## 快速开始（本地运行）
 
-环境要求：Python 3.10+。
+环境要求：Python 3.10+。推荐用 [uv](https://docs.astral.sh/uv/) 管理依赖：下文 `uv run --with-requirements requirements.txt ...` 会自动装好依赖，无需手动建虚拟环境。`build.sh` / `build.ps1` 优先走 uv，找不到 uv 时回退到本地 `.venv` + `pip`。
 
 ### 1. 使用预设直链（例如全套 MiSans 或 Google 默认组合）
 
@@ -70,7 +70,7 @@ Windows PowerShell：
 例如：将下载好的 HarmonyOS Sans 放入 `fonts/cjk/`，英文用 `roboto`，数字用自定义直链：
 
 ```bash
-python3 scripts/build.py \
+uv run --with-requirements requirements.txt python scripts/build.py \
   --cjk local \
   --latin roboto \
   --digits https://example.com/MyDigits-VF.ttf \
@@ -80,7 +80,7 @@ python3 scripts/build.py \
 ### 3. 仅替换英文和数字，保留 MFGA 原中文兜底
 
 ```bash
-python3 scripts/build.py \
+uv run --with-requirements requirements.txt python scripts/build.py \
   --cjk keep \
   --latin roboto \
   --digits follow-latin \
@@ -92,7 +92,7 @@ python3 scripts/build.py \
 将 `MFGA-SELFUSE-*.zip` 下载到本地后，配合本地字体目录离线构建：
 
 ```bash
-python3 scripts/build.py \
+uv run --with-requirements requirements.txt python scripts/build.py \
   --mfga-source ./MFGA-SELFUSE-17.1.2.12-18-alpha2.zip \
   --cjk ./fonts/cjk \
   --latin follow-cjk \

@@ -42,15 +42,16 @@
 ## 4. 已完成验证（离线环境）
 
 - `presets/fonts.json` 与 `.github/workflows/build-mfga.yml` 语法校验通过。
-- `python3 -m unittest discover -s tests -v` 单元测试通过。
+- `uv run --with-requirements requirements.txt python -m unittest discover -s tests -v` 单元测试通过。
 - E2E 合成测试 1（单源统一替换）与 E2E 合成测试 2（中 / 英 / 数混搭替换，含 `OS/2.usWeightClass` 与 `cmap` 检查）均通过。
 - **未在当前离线环境验证项**：真实外网下载直链与真实 `MFGA-SELFUSE` 压缩包联调。
 
 ## 5. 接手后建议立即执行的联调命令
 
+Python 依赖统一走 uv（无需手动 `pip install`，`build.sh` / `build.ps1` 已优先调用 `uv run`）：
+
 ```bash
-pip install -r requirements.txt
-python3 -m unittest discover -s tests -v
+uv run --with-requirements requirements.txt python -m unittest discover -s tests -v
 
 # 1) 全套 MiSans
 ./build.sh --cjk misans --latin follow-cjk --digits follow-latin --module-name "MFGA MiSans"
@@ -61,6 +62,8 @@ python3 -m unittest discover -s tests -v
 # 3) Google 默认组合（Noto Sans CJK SC + Roboto）
 ./build.sh --cjk noto-sans-cjk-sc --latin roboto --digits follow-latin --prefer-vf --module-name "MFGA Google Default"
 ```
+
+> 若 uv 默认缓存目录不可写（本机沙箱下报 `拒绝访问 (os error 5)`），给 `uv run` 加 `--cache-dir .uv-cache`（该目录已在 `.gitignore` 中忽略），或设置环境变量 `UV_CACHE_DIR=.uv-cache`。
 
 ## 6. 已知坑与设计约束
 
