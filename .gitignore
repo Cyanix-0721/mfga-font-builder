@@ -1,0 +1,15 @@
+.venv/
+__pycache__/
+*.pyc
+build_work/
+dist/
+*.zip
+.DS_Store
+Thumbs.db
+# Keep directory structure markers, ignore user-dropped local font binaries by default
+fonts/cjk/*
+!fonts/cjk/.gitkeep
+fonts/latin/*
+!fonts/latin/.gitkeep
+fonts/digits/*
+!fonts/digits/.gitkeep

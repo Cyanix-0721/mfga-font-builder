@@ -1,0 +1,58 @@
+{
+  "misans": {
+    "description": "小米 MiSans 免费商用字体（简中 + 拉丁，10 静态字重）",
+    "url": "https://hyperos.mi.com/font-download/MiSans.zip",
+    "homepage": "https://hyperos.mi.com/font",
+    "roles": ["cjk", "latin", "digits"],
+    "prefer_vf": false
+  },
+  "misans-l3": {
+    "description": "小米 MiSans L3（GB18030-2022 生僻字扩展包）",
+    "url": "https://hyperos.mi.com/font-download/MiSans_L3.zip",
+    "homepage": "https://hyperos.mi.com/font",
+    "roles": ["cjk"],
+    "prefer_vf": false
+  },
+  "noto-sans-cjk-sc": {
+    "description": "Google Noto Sans CJK SC（Android 默认简体中文，OFL 开源可变 TTF）",
+    "url": "https://raw.githubusercontent.com/notofonts/noto-cjk/main/Sans/Variable/TTF/NotoSansCJKsc-VF.ttf",
+    "homepage": "https://github.com/notofonts/noto-cjk",
+    "roles": ["cjk"],
+    "prefer_vf": true
+  },
+  "google-sans": {
+    "description": "Google Sans（Pixel 系几何无衬线拉丁与数字，SIL OFL 1.1 可变 TTF）",
+    "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/googlesans/GoogleSans%5BGRAD,opsz,wght%5D.ttf",
+    "homepage": "https://github.com/googlefonts/googlesans",
+    "roles": ["latin", "digits"],
+    "prefer_vf": true
+  },
+  "google-sans-flex": {
+    "description": "Google Sans Flex（六轴可变字体，SIL OFL 1.1 可变 TTF）",
+    "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/googlesansflex/GoogleSansFlex%5BGRAD,ROND,opsz,slnt,wdth,wght%5D.ttf",
+    "homepage": "https://fonts.google.com/specimen/Google+Sans+Flex",
+    "roles": ["latin", "digits"],
+    "prefer_vf": true
+  },
+  "roboto": {
+    "description": "Google Roboto 可变字体（Android 原生默认拉丁与数字）",
+    "url": "https://github.com/googlefonts/roboto-3-classic/releases/latest/download/Roboto_v3.016.zip",
+    "homepage": "https://fonts.google.com/specimen/Roboto",
+    "roles": ["latin", "digits"],
+    "prefer_vf": true
+  },
+  "inter": {
+    "description": "Inter（现代无衬线英文字体与清晰数字）",
+    "url": "https://github.com/rsms/inter/releases/latest/download/Inter-4.1.zip",
+    "homepage": "https://rsms.me/inter/",
+    "roles": ["latin", "digits"],
+    "prefer_vf": true
+  },
+  "jetbrains-mono": {
+    "description": "JetBrains Mono（高辨识度等宽数字与拉丁字体）",
+    "url": "https://github.com/JetBrains/JetBrainsMono/releases/download/v2.304/JetBrainsMono-2.304.zip",
+    "homepage": "https://www.jetbrains.com/lp/mono/",
+    "roles": ["latin", "digits"],
+    "prefer_vf": false
+  }
+}

@@ -1,0 +1,260 @@
+#!/usr/bin/env python3
+"""CLI entrypoint for MFGA Font Builder (local or GitHub Actions CI)."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import shutil
+import sys
+from pathlib import Path
+from typing import Dict, Optional, Tuple
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+REPO_ROOT = SCRIPT_DIR.parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+from font_ops import build_weight_fonts, resolve_role_weights
+from mfga_pack import (
+    download_file,
+    fetch_or_locate_mfga_zip,
+    inject_fonts_and_pack,
+    slugify_name,
+)
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="[%(levelname)s] %(name)s: %(message)s",
+)
+logger = logging.getLogger("mfga.build")
+
+
+def load_presets(presets_file: Path) -> Dict[str, dict]:
+    if not presets_file.is_file():
+        return {}
+    return json.loads(presets_file.read_text(encoding="utf-8"))
+
+
+def resolve_font_source_path(
+    role: str,
+    spec: str,
+    presets: Dict[str, dict],
+    work_dir: Path,
+) -> Tuple[Optional[Path], bool]:
+    """Resolve a role spec into (local Path or None, preset prefer_vf hint)."""
+    spec_clean = spec.strip()
+    lower = spec_clean.lower()
+
+    if lower in {"keep", "none", ""}:
+        return None, False
+
+    if lower == "local":
+        local_dir = REPO_ROOT / "fonts" / role
+        if not local_dir.is_dir():
+            raise FileNotFoundError(f"Local font directory not found: {local_dir}")
+        return local_dir, False
+
+    if lower in presets:
+        preset = presets[lower]
+        url = preset["url"]
+        ext = ".zip" if url.lower().endswith(".zip") else Path(url.split("?")[0]).suffix or ".zip"
+        dest = work_dir / "downloads" / f"{role}_{lower}{ext}"
+        if not dest.exists():
+            download_file(url, dest)
+        return dest, bool(preset.get("prefer_vf", False))
+
+    if spec_clean.startswith(("http://", "https://")):
+        fname = spec_clean.rsplit("/", 1)[-1].split("?")[0] or f"{role}_font.zip"
+        dest = work_dir / "downloads" / f"{role}_{fname}"
+        if not dest.exists():
+            download_file(spec_clean, dest)
+        return dest, False
+
+    p = Path(spec_clean).expanduser()
+    if not p.is_absolute():
+        p = (Path.cwd() / p).resolve()
+    if not p.exists():
+        raise FileNotFoundError(
+            f"Font source for '{role}' not found as preset, URL, or path: {spec_clean}"
+        )
+    return p, False
+
+
+def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Build a customized MFGA Magisk/KSU font module with selectable CJK, Latin, and Digits sources."
+    )
+    parser.add_argument(
+        "--mfga-source",
+        default="latest-selfuse",
+        help="MFGA base module: 'latest-selfuse', 'latest', direct .zip URL, or local .zip path.",
+    )
+    parser.add_argument(
+        "--cjk",
+        default="misans",
+        help="Chinese/CJK font source: preset name, 'local' (fonts/cjk), 'keep', local path, or direct URL.",
+    )
+    parser.add_argument(
+        "--latin",
+        default="follow-cjk",
+        help="English/Latin font source: 'follow-cjk', preset name, 'local' (fonts/latin), 'keep', path, or URL.",
+    )
+    parser.add_argument(
+        "--digits",
+        default="follow-latin",
+        help="Digits (0-9) font source: 'follow-latin', 'follow-cjk', preset name, 'local' (fonts/digits), 'keep', path, or URL.",
+    )
+    parser.add_argument(
+        "--digits-include-punct",
+        action="store_true",
+        help="Also take numeric punctuation (+ - , . / : %%) from the independent digits font.",
+    )
+    parser.add_argument(
+        "--prefer-vf",
+        action="store_true",
+        help="Prefer instantiating a Variable Font when both static and VF files exist.",
+    )
+    parser.add_argument(
+        "--keep-pua",
+        action="store_true",
+        help="Do not strip Private Use Area (PUA) codepoints from main fonts (default strips PUA).",
+    )
+    parser.add_argument(
+        "--module-name",
+        default="MFGA Custom Font",
+        help="Custom module display name written to module.prop.",
+    )
+    parser.add_argument(
+        "--keep-update-json",
+        action="store_true",
+        help="Keep updateJson in module.prop (default removes it so upstream updates do not overwrite custom fonts).",
+    )
+    parser.add_argument(
+        "--output-dir",
+        default="dist",
+        help="Directory for the packaged .zip and build-report.json.",
+    )
+    parser.add_argument(
+        "--work-dir",
+        default="build_work",
+        help="Temporary working directory.",
+    )
+    parser.add_argument(
+        "--clean",
+        action="store_true",
+        help="Clean working directory before building.",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: Optional[list[str]] = None) -> int:
+    args = parse_args(argv)
+    presets = load_presets(REPO_ROOT / "presets" / "fonts.json")
+
+    work_dir = Path(args.work_dir).resolve()
+    if args.clean and work_dir.exists():
+        shutil.rmtree(work_dir)
+    work_dir.mkdir(parents=True, exist_ok=True)
+
+    output_dir = Path(args.output_dir).resolve()
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    # 1. Resolve CJK / Latin / Digits font weights
+    cjk_weights = None
+    latin_weights = None
+    digits_weights = None
+    role_reports: Dict[str, object] = {}
+
+    cjk_path, cjk_vf = resolve_font_source_path("cjk", args.cjk, presets, work_dir)
+    if cjk_path is not None:
+        cjk_weights, role_reports["cjk"] = resolve_role_weights(
+            "cjk", cjk_path, work_dir, prefer_vf=args.prefer_vf or cjk_vf
+        )
+    else:
+        role_reports["cjk"] = {"mode": "keep-upstream"}
+
+    latin_spec = args.latin.strip().lower()
+    if latin_spec == "follow-cjk":
+        latin_weights = cjk_weights
+        role_reports["latin"] = {"mode": "follow-cjk"}
+    else:
+        lat_path, lat_vf = resolve_font_source_path("latin", args.latin, presets, work_dir)
+        if lat_path is not None:
+            latin_weights, role_reports["latin"] = resolve_role_weights(
+                "latin", lat_path, work_dir, prefer_vf=args.prefer_vf or lat_vf
+            )
+        else:
+            role_reports["latin"] = {"mode": "keep-upstream"}
+
+    digits_spec = args.digits.strip().lower()
+    if digits_spec == "follow-latin":
+        digits_weights = latin_weights
+        role_reports["digits"] = {"mode": "follow-latin"}
+    elif digits_spec == "follow-cjk":
+        digits_weights = cjk_weights
+        role_reports["digits"] = {"mode": "follow-cjk"}
+    else:
+        dig_path, dig_vf = resolve_font_source_path("digits", args.digits, presets, work_dir)
+        if dig_path is not None:
+            digits_weights, role_reports["digits"] = resolve_role_weights(
+                "digits", dig_path, work_dir, prefer_vf=args.prefer_vf or dig_vf
+            )
+        else:
+            role_reports["digits"] = {"mode": "keep-upstream"}
+
+    if not any((cjk_weights, latin_weights, digits_weights)):
+        raise ValueError("At least one of --cjk, --latin, or --digits must specify a font source.")
+
+    # 2. Build 100.ttf..900.ttf
+    built_fonts_dir = work_dir / "built_fonts"
+    font_report = build_weight_fonts(
+        out_dir=built_fonts_dir,
+        work_dir=work_dir,
+        cjk_weights=cjk_weights,
+        latin_weights=latin_weights,
+        digits_weights=digits_weights,
+        strip_pua=not args.keep_pua,
+        digits_include_punct=args.digits_include_punct,
+    )
+
+    # 3. Fetch MFGA base zip and package
+    mfga_zip, mfga_ver = fetch_or_locate_mfga_zip(args.mfga_source, work_dir / "mfga_dl")
+    out_zip_name = f"{slugify_name(args.module_name)}-{slugify_name(mfga_ver)}.zip"
+    out_zip_path = output_dir / out_zip_name
+
+    pack_report = inject_fonts_and_pack(
+        mfga_zip=mfga_zip,
+        built_fonts_dir=built_fonts_dir,
+        output_zip=out_zip_path,
+        work_dir=work_dir,
+        module_name=args.module_name,
+        keep_update_json=args.keep_update_json,
+    )
+
+    full_report = {
+        "inputs": {
+            "mfga_source": args.mfga_source,
+            "cjk": args.cjk,
+            "latin": args.latin,
+            "digits": args.digits,
+            "module_name": args.module_name,
+        },
+        "roles": role_reports,
+        "font_build": font_report,
+        "package": pack_report,
+    }
+    report_path = output_dir / "build-report.json"
+    report_path.write_text(
+        json.dumps(full_report, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+
+    logger.info("Build complete: %s", out_zip_path)
+    logger.info("Build report:   %s", report_path)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

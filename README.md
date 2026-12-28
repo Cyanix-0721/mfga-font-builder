@@ -1,0 +1,141 @@
+# MFGA Font Builder
+
+基于 [Numbersf/MakeFontsGreatAgain](https://github.com/Numbersf/MakeFontsGreatAgain)（`MFGA-SELFUSE`）的自动化字体替换与打包工具仓库。
+
+支持**本地脚本**与 **GitHub Actions 手动 CI 触发**，可分别指定 **中文（CJK）**、**英文（Latin）**、**数字（Digits）** 的字体来源（预设直链、任意 HTTP/HTTPS 直链、本地文件夹/压缩包/单字体），自动完成字重映射或可变字体实例化、多字体子集融合、PUA 私用区冲突清理、配置校验与 Magisk / KernelSU / APatch 模块打包。
+
+## 核心特性
+
+- **中 / 英 / 数独立选源**：支持全套统一替换（如全部使用 MiSans），也支持混搭（例如 `中文=MiSans` + `英文=Roboto` + `数字=JetBrains Mono`），或仅替换英文/数字而保留 MFGA 默认中文兜底。
+- **多种输入方式**：
+  - 内置预设名称（`presets/fonts.json`，如 `misans`、`misans-l3`、`noto-sans-cjk-sc`、`roboto`、`inter`、`jetbrains-mono`）；
+  - 任意 `.zip` / `.ttf` / `.otf` 直链 URL；
+  - 本地目录（将字体直接放进 `fonts/cjk/`、`fonts/latin/`、`fonts/digits/`）或任意本地路径。
+- **字重自动适配**：自动识别静态多字重文件（`Thin`–`Heavy` / `100`–`900`）并映射到 MFGA 所需的 `100.ttf`–`900.ttf`；若提供可变字体（Variable Font，含 `wght` 轴），自动使用 `fontTools` 精确实例化 100–900 整百字重。
+- **PUA 冲突自动清理**：默认剔除主字体中的私用区（`U+E000–U+F8FF`、`U+F0000–U+FFFFD`、`U+100000–U+10FFFD`）码位映射，避免覆盖 MFGA 内置的 `Private-UseTest.ttf`、`ZUno-Number.ttf` 等图标与编码显示。
+- **本地 + CI 双模式**：提供跨平台本地脚本（`build.sh` / `build.ps1` / `scripts/build.py`）与开箱即用的 GitHub Actions 手动触发工作流（`.github/workflows/build-mfga.yml`）。
+
+## 常见字体获取与选源参考
+
+| 字体 | 授权说明 | 使用方式 |
+| :--- | :--- | :--- |
+| **MiSans / MiSans L3** | 免费商用（小米） | 直接填预设 `misans` / `misans-l3` |
+| **Google Noto Sans CJK SC** | SIL OFL 1.1 开源 | 直接填预设 `noto-sans-cjk-sc`（Android 默认中文） |
+| **Google Roboto** | Apache 2.0 / OFL 开源 | 直接填预设 `roboto`（Android 默认拉丁/数字） |
+| **Google Sans / Google Sans Flex** | SIL OFL 1.1 开源 | 从 [Google Fonts](https://fonts.google.com/specimen/Google+Sans+Flex) 或 [google/fonts](https://github.com/google/fonts/tree/main/ofl/googlesans) 下载 TTF 放入 `fonts/latin/` |
+| **HarmonyOS Sans** | 免费商用（华为，非开源协议） | 从 [华为开发者联盟设计资源页](https://developer.huawei.com/consumer/cn/design/resource-V1/) 下载字体包放入 `fonts/cjk/`（或传直链） |
+
+## 目录结构
+
+```text
+mfga-font-builder/
+├── .github/workflows/build-mfga.yml   # GitHub Actions 手动 CI 打包工作流
+├── presets/fonts.json                 # 内置字体源预设（可扩展）
+├── fonts/
+│   ├── cjk/                           # 放本地中文字体（TTF/OTF/VF 或 ZIP）
+│   ├── latin/                         # 放本地英文字体
+│   └── digits/                        # 放本地数字字体
+├── scripts/
+│   ├── build.py                       # 主入口 CLI
+│   ├── font_ops.py                    # 字重识别、VF 实例化、子集裁剪、多字体融合、PUA 清理
+│   └── mfga_pack.py                   # MFGA 基准包拉取、替换、配置修改、打包与校验
+├── tests/test_pipeline.py             # 离线单元测试与端到端合成测试
+├── build.sh                           # Linux / macOS 一键脚本
+├── build.ps1                          # Windows PowerShell 一键脚本
+└── requirements.txt                   # Python 依赖
+```
+
+## 快速开始（本地运行）
+
+环境要求：Python 3.10+。
+
+### 1. 使用预设直链（例如全套 MiSans 或 Google 默认组合）
+
+Linux / macOS：
+```bash
+# 全套 MiSans
+./build.sh --cjk misans --latin follow-cjk --digits follow-latin --module-name "MFGA MiSans"
+
+# Google 默认组合（Noto Sans CJK SC + Roboto）
+./build.sh --cjk noto-sans-cjk-sc --latin roboto --digits follow-latin --module-name "MFGA Google Default"
+```
+
+Windows PowerShell：
+```powershell
+.\build.ps1 --cjk misans --latin follow-cjk --digits follow-latin --module-name "MFGA MiSans"
+```
+
+### 2. 中 / 英 / 数混搭（直链 + 本地混合）
+
+例如：将下载好的 HarmonyOS Sans 放入 `fonts/cjk/`，英文用 `roboto`，数字用自定义直链：
+
+```bash
+python3 scripts/build.py \
+  --cjk local \
+  --latin roboto \
+  --digits https://example.com/MyDigits-VF.ttf \
+  --module-name "MFGA Harmony Mix"
+```
+
+### 3. 仅替换英文和数字，保留 MFGA 原中文兜底
+
+```bash
+python3 scripts/build.py \
+  --cjk keep \
+  --latin roboto \
+  --digits follow-latin \
+  --module-name "MFGA Roboto Latin"
+```
+
+### 4. 使用本地已下载好的 MFGA 基准包（完全离线构建）
+
+将 `MFGA-SELFUSE-*.zip` 下载到本地后，配合本地字体目录离线构建：
+
+```bash
+python3 scripts/build.py \
+  --mfga-source ./MFGA-SELFUSE-17.1.2.12-18-alpha2.zip \
+  --cjk ./fonts/cjk \
+  --latin follow-cjk \
+  --digits follow-latin
+```
+
+打包完成后的模块位于 `dist/` 目录，同时附带 `build-report.json` 记录字重映射与校验信息。
+
+## 使用 GitHub Actions 手动 CI 打包
+
+1. 将本仓库推送到你自己的 GitHub 仓库（如需使用本地字体，也可先将字体文件提交到 `fonts/cjk/`、`fonts/latin/` 或 `fonts/digits/`，注意版权许可）。
+2. 打开仓库的 **Actions** → 选择 **Build Custom MFGA Font Module** → 点击 **Run workflow**。
+3. 在表单中填写参数：
+   - `mfga_source`：默认 `latest-selfuse`（自动拉取上游最新 `MFGA-SELFUSE` 资产），也可填指定 Release `.zip` 直链。
+   - `cjk_source`：填预设名（如 `misans`、`misans-l3`、`noto-sans-cjk-sc`）、`local`（读取 `fonts/cjk/`）、`keep`（不替换中文）或任意直链 URL。
+   - `latin_source`：填 `follow-cjk`、预设名（如 `roboto`、`inter`、`misans`）、`local`（读取 `fonts/latin/`）或直链 URL。
+   - `digits_source`：填 `follow-latin`、预设名（如 `roboto`、`jetbrains-mono`、`inter`）、`local`（读取 `fonts/digits/`）或直链 URL。
+   - `strip_pua`：默认勾选（清理私用区冲突）。
+   - `publish_release`：勾选后会自动创建 GitHub Release 并挂载打包好的 `.zip`（默认仅作为 Workflow Artifact 保留）。
+4. 运行完成后，在当前 Workflow Run 页面的 **Artifacts** 区域下载模块 `.zip`。
+
+## 常用参数说明（`scripts/build.py`）
+
+| 参数 | 默认值 | 说明 |
+| :--- | :--- | :--- |
+| `--mfga-source` | `latest-selfuse` | `latest-selfuse`、`latest`、直链 URL 或本地 `.zip` 路径 |
+| `--cjk` | `misans` | 预设名、`local`、`keep`、本地路径或直链 URL |
+| `--latin` | `follow-cjk` | `follow-cjk`、预设名、`local`、本地路径或直链 URL |
+| `--digits` | `follow-latin` | `follow-latin`、预设名、`local`、本地路径或直链 URL |
+| `--digits-include-punct` | `false` | 独立数字字体是否同时接管 `. , : % + -` 等数字常用符号 |
+| `--prefer-vf` | `false` | 当目录内同时存在静态字重和可变字体时，优先使用可变字体实例化 |
+| `--keep-pua` | `false` | 保留主字体原有私用区（PUA）码位（默认自动清理） |
+| `--module-name` | `MFGA Custom Font` | 写入 `module.prop` 的模块显示名称 |
+| `--keep-update-json` | `false` | 保留 `module.prop` 中的 `updateJson`（默认移除，防止被上游在线更新覆盖） |
+| `--output-dir` | `dist` | 输出目录 |
+
+## 刷入与使用提示
+
+- 在 Magisk / KernelSU / APatch 中刷入生成的 `.zip` 并重启。
+- 若需覆盖 Google 系应用，请在管理器中点击「操作」（`action.sh`）或打开 WebUI 执行屏蔽 GMS 字体。
+- ColorOS 等定制系统部分自带应用需在系统字体设置中启用 **Roboto** 后才能被模块接管。
+- Android 12+ 设备可直接在 MFGA WebUI 的「字体工作台」实时微调全局字重。
+
+## 许可说明
+
+本构建脚本仓库采用 MIT License。各上游字体及 MFGA 模块本体遵循其各自原有许可协议（详见对应项目主页）。
