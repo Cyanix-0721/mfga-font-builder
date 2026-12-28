@@ -16,7 +16,7 @@ REPO_ROOT = SCRIPT_DIR.parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-from font_ops import build_weight_fonts, resolve_role_weights
+from font_ops import TARGET_WEIGHTS, build_cjk_fallback_font, build_weight_fonts, resolve_role_weights
 from mfga_pack import (
     download_file,
     fetch_or_locate_mfga_zip,
@@ -95,6 +95,12 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         "--cjk",
         default="misans",
         help="Chinese/CJK font source: preset name, 'local' (fonts/cjk), 'keep', local path, or direct URL.",
+    )
+    parser.add_argument(
+        "--cjk-fallback",
+        default=None,
+        help="Optional CJK fallback font (preset name e.g. 'misans-l3', local path, or direct URL): "
+        "only fills codepoints missing from the main CJK fonts.",
     )
     parser.add_argument(
         "--latin",
@@ -219,6 +225,29 @@ def main(argv: Optional[list[str]] = None) -> int:
         digits_include_punct=args.digits_include_punct,
     )
 
+    # 2b. Optional CJK fallback: only fills codepoints missing from the main weights.
+    cjk_fallback_report: Dict[str, object] = {}
+    fallback_font_path: Optional[Path] = None
+    if args.cjk_fallback and args.cjk_fallback.strip().lower() not in {"", "keep", "none"}:
+        fb_input, fb_vf = resolve_font_source_path(
+            "cjk-fallback", args.cjk_fallback, presets, work_dir
+        )
+        if fb_input is None:
+            raise ValueError(f"Invalid --cjk-fallback source: {args.cjk_fallback}")
+        fb_weights, fb_meta = resolve_role_weights(
+            "cjk-fallback", fb_input, work_dir, prefer_vf=fb_vf
+        )
+        fallback_font_path = built_fonts_dir / "MiSansL3-Fallback.ttf"
+        cjk_fallback_report = build_cjk_fallback_font(
+            fallback_path=fb_weights[400],
+            main_weight_fonts={w: built_fonts_dir / f"{w}.ttf" for w in TARGET_WEIGHTS},
+            out_path=fallback_font_path,
+            strip_pua=not args.keep_pua,
+        )
+        cjk_fallback_report["resolved_mode"] = fb_meta.get("mode")
+        if not cjk_fallback_report.get("generated"):
+            fallback_font_path = None
+
     # 3. Fetch MFGA base zip and package
     mfga_zip, mfga_ver = fetch_or_locate_mfga_zip(args.mfga_source, work_dir / "mfga_dl")
     out_zip_name = f"{slugify_name(args.module_name)}-{slugify_name(mfga_ver)}.zip"
@@ -231,6 +260,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         work_dir=work_dir,
         module_name=args.module_name,
         keep_update_json=args.keep_update_json,
+        fallback_font=fallback_font_path,
     )
 
     full_report = {
@@ -239,10 +269,12 @@ def main(argv: Optional[list[str]] = None) -> int:
             "cjk": args.cjk,
             "latin": args.latin,
             "digits": args.digits,
+            "cjk_fallback": args.cjk_fallback,
             "module_name": args.module_name,
         },
         "roles": role_reports,
         "font_build": font_report,
+        "cjk_fallback": cjk_fallback_report,
         "package": pack_report,
     }
     report_path = output_dir / "build-report.json"

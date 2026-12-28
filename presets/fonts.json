@@ -7,10 +7,10 @@
     "prefer_vf": false
   },
   "misans-l3": {
-    "description": "小米 MiSans L3（GB18030-2022 生僻字扩展包）",
+    "description": "小米 MiSans L3（GB18030-2022 生僻字扩展包；仅 Regular 单字重，不可单独作主字体，请用 --cjk-fallback）",
     "url": "https://hyperos.mi.com/font-download/MiSans_L3.zip",
     "homepage": "https://hyperos.mi.com/font",
-    "roles": ["cjk"],
+    "roles": ["cjk-fallback"],
     "prefer_vf": false
   },
   "noto-sans-cjk-sc": {

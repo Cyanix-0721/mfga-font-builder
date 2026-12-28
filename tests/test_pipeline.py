@@ -8,13 +8,51 @@ import sys
 import tempfile
 import unittest
 import zipfile
+import xml.etree.ElementTree as ET
 from pathlib import Path
+
+from fontTools.fontBuilder import FontBuilder
+from fontTools.pens.ttGlyphPen import TTGlyphPen
+from fontTools.ttLib import TTFont
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "scripts"))
 
 import font_ops
 import mfga_pack
+
+
+def _write_test_font(path: Path, codepoints: list[int], weight: int = 400) -> None:
+    """Write a minimal valid TrueType font containing the given codepoints."""
+    glyph_names = [".notdef"] + [f"uni{cp:04X}" for cp in codepoints]
+    builder = FontBuilder(1000, isTTF=True)
+    builder.setupGlyphOrder(glyph_names)
+    builder.setupCharacterMap({cp: f"uni{cp:04X}" for cp in codepoints})
+    glyphs = {}
+    for name in glyph_names:
+        pen = TTGlyphPen(None)
+        if name != ".notdef":
+            pen.moveTo((0, 0))
+            pen.lineTo((0, 500))
+            pen.lineTo((500, 500))
+            pen.lineTo((500, 0))
+            pen.closePath()
+        glyphs[name] = pen.glyph()
+    builder.setupGlyf(glyphs)
+    builder.setupHorizontalMetrics({name: (600, 0) for name in glyph_names})
+    builder.setupHorizontalHeader(ascent=800, descent=-200)
+    builder.setupNameTable({"familyName": "MFGATestMain", "styleName": f"Weight {weight}"})
+    builder.setupOS2(
+        sTypoAscender=800,
+        sTypoDescender=-200,
+        sxHeight=500,
+        sCapHeight=700,
+        usWinAscent=800,
+        usWinDescent=200,
+        usWeightClass=weight,
+    )
+    builder.setupPost()
+    builder.save(str(path))
 
 
 class TestWeightMapping(unittest.TestCase):
@@ -74,6 +112,88 @@ class TestMfgaPatching(unittest.TestCase):
         self.assertIn("inter", presets)
         for key, item in presets.items():
             self.assertTrue(item["url"].startswith("https://"), f"Bad URL in preset {key}")
+
+
+class TestCjkFallback(unittest.TestCase):
+    def test_cjk_fallback_only_fills_missing_codepoints(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            built_dir = d / "built"
+            built_dir.mkdir()
+            main_fonts = {}
+            for w in font_ops.TARGET_WEIGHTS:
+                p = built_dir / f"{w}.ttf"
+                _write_test_font(p, [0x4E00], w)
+                main_fonts[w] = p
+            before = {w: p.read_bytes() for w, p in main_fonts.items()}
+
+            fallback_src = d / "MiSansL3.otf"
+            _write_test_font(fallback_src, [0x4E00, 0x20000], 400)
+            fallback_out = built_dir / "MiSansL3-Fallback.ttf"
+
+            report = font_ops.build_cjk_fallback_font(fallback_src, main_fonts, fallback_out)
+            self.assertTrue(report["generated"])
+            self.assertEqual(report["missing_codepoints"], 1)
+
+            with TTFont(str(fallback_out)) as fb:
+                self.assertIn(0x20000, fb.getBestCmap())
+                self.assertNotIn(0x4E00, fb.getBestCmap())
+                self.assertEqual(fb["OS/2"].usWeightClass, 400)
+            for w, p in main_fonts.items():
+                self.assertEqual(p.read_bytes(), before[w])
+                with TTFont(str(p)) as mf:
+                    self.assertIn(0x4E00, mf.getBestCmap())
+                    self.assertEqual(mf["OS/2"].usWeightClass, w)
+
+            # Minimal MFGA module: fonts.xml + module.prop, then pack with the fallback font.
+            src = d / "mfga_src"
+            (src / "system" / "fonts").mkdir(parents=True)
+            for w in font_ops.TARGET_WEIGHTS:
+                (src / "system" / "fonts" / f"{w}.ttf").write_bytes(b"placeholder")
+            (src / "module.prop").write_text(
+                "id=MFGA\nname=Old Name\nversion=1.0\nupdateJson=https://example.com/u.json\n",
+                encoding="utf-8",
+            )
+            (src / "fonts.xml").write_text(
+                '<?xml version="1.0" encoding="utf-8"?>\n'
+                '<familyset version="23">\n'
+                '    <family lang="zh">\n'
+                '        <font weight="400" style="normal">400.ttf</font>\n'
+                "    </family>\n"
+                "</familyset>\n",
+                encoding="utf-8",
+            )
+            mfga_zip = d / "mfga.zip"
+            with zipfile.ZipFile(mfga_zip, "w") as zf:
+                for f in src.rglob("*"):
+                    if f.is_file():
+                        zf.write(f, f.relative_to(src).as_posix())
+
+            out_zip = d / "out.zip"
+            pack = mfga_pack.inject_fonts_and_pack(
+                mfga_zip=mfga_zip,
+                built_fonts_dir=built_dir,
+                output_zip=out_zip,
+                work_dir=d / "work",
+                module_name="MFGA Test",
+                fallback_font=fallback_out,
+            )
+            self.assertTrue(pack["fallback"]["inserted"])
+            self.assertIn("system/fonts/MiSansL3-Fallback.ttf", zipfile.ZipFile(out_zip).namelist())
+
+            with zipfile.ZipFile(out_zip) as zf:
+                xml_bytes = zf.read("fonts.xml")
+            root = ET.fromstring(xml_bytes)
+            last_family = root.findall("family")[-1]
+            self.assertEqual(last_family.get("lang"), "zh")
+            self.assertEqual(last_family.find("font").text, "MiSansL3-Fallback.ttf")
+
+    def test_misans_l3_preset_is_fallback_only(self) -> None:
+        presets = json.loads((REPO_ROOT / "presets" / "fonts.json").read_text(encoding="utf-8"))
+        l3 = presets["misans-l3"]
+        self.assertEqual(l3["roles"], ["cjk-fallback"])
+        self.assertIn("Regular", l3["description"])
+        self.assertIn("不可单独作主字体", l3["description"])
 
 
 if __name__ == "__main__":

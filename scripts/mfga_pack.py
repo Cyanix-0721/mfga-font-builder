@@ -11,6 +11,7 @@ import xml.etree.ElementTree as ET
 import zipfile
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
+from xml.sax.saxutils import escape as xml_escape
 
 import requests
 from fontTools.ttLib import TTFont
@@ -166,6 +167,64 @@ def validate_fonts_xml(module_root: Path) -> List[str]:
     return checked
 
 
+def _find_fonts_xml(module_root: Path) -> Path:
+    """Locate the single fonts.xml file to hook a fallback family into."""
+    direct = module_root / "fonts.xml"
+    candidates = [direct] if direct.is_file() else []
+    if not candidates:
+        candidates = sorted(p for p in module_root.rglob("fonts.xml") if p.is_file())
+    if not candidates:
+        raise FileNotFoundError(
+            "未找到可挂载的 fonts.xml，无法注册独立 CJK fallback 字体。"
+            "请确认 MFGA 基准包含 fonts.xml，或改用合并补缺方案。"
+        )
+    if len(candidates) > 1:
+        raise ValueError(
+            "发现多个 fonts.xml，无法确定安全挂载点："
+            + ", ".join(str(p.relative_to(module_root)) for p in candidates)
+        )
+    return candidates[0]
+
+
+def add_fallback_family_to_fonts_xml(
+    module_root: Path,
+    font_filename: str = "MiSansL3-Fallback.ttf",
+    lang: str = "zh",
+) -> Dict[str, object]:
+    """Append a <family> node for a standalone fallback font to the end of fonts.xml.
+
+    The node is appended right before </familyset> so Android's font matching
+    tries it only after all main families. The edited file is parsed again with
+    xml.etree.ElementTree to guarantee it stays well-formed.
+    """
+    xml_path = _find_fonts_xml(module_root)
+    text = xml_path.read_text(encoding="utf-8")
+    rel = str(xml_path.relative_to(module_root))
+
+    if font_filename in text:
+        return {"fonts_xml": rel, "inserted": False, "reason": "already-present"}
+
+    root = ET.parse(str(xml_path)).getroot()
+    if not root.tag.endswith("familyset"):
+        raise ValueError(f"fonts.xml 根节点不是 familyset: {root.tag}")
+
+    matches = list(re.finditer(r"</\s*familyset\s*>", text))
+    if not matches:
+        raise ValueError("fonts.xml 中未找到 </familyset> 结束标签")
+
+    node = (
+        "    <!-- MiSans L3 fallback: only fills codepoints missing from main fonts -->\n"
+        f'    <family lang="{xml_escape(lang)}">\n'
+        f'        <font weight="400" style="normal">{xml_escape(font_filename)}</font>\n'
+        "    </family>\n"
+    )
+    m = matches[-1]
+    xml_path.write_text(text[: m.start()] + node + text[m.start() :], encoding="utf-8")
+
+    ET.parse(str(xml_path))
+    return {"fonts_xml": rel, "inserted": True, "font": font_filename}
+
+
 def inject_fonts_and_pack(
     mfga_zip: Path,
     built_fonts_dir: Path,
@@ -173,6 +232,8 @@ def inject_fonts_and_pack(
     work_dir: Path,
     module_name: Optional[str] = None,
     keep_update_json: bool = False,
+    fallback_font: Optional[Path] = None,
+    fallback_filename: str = "MiSansL3-Fallback.ttf",
 ) -> Dict[str, object]:
     """Extract MFGA base zip, replace 100..900.ttf, validate, and repackage flashable zip."""
     extract_dir = work_dir / "mfga_unpacked"
@@ -204,6 +265,13 @@ def inject_fonts_and_pack(
         shutil.copy2(src, dst)
         replaced.append(str(dst.relative_to(module_root)))
 
+    fallback_result: Optional[Dict[str, object]] = None
+    if fallback_font is not None:
+        fb_dst = target_font_dir / fallback_filename
+        shutil.copy2(fallback_font, fb_dst)
+        fallback_result = add_fallback_family_to_fonts_xml(module_root, fallback_filename)
+        fallback_result["file"] = str(fb_dst.relative_to(module_root))
+
     prop_meta = patch_module_prop(
         module_root,
         module_name=module_name,
@@ -234,6 +302,7 @@ def inject_fonts_and_pack(
         "output_zip": str(output_zip),
         "target_font_dir": str(target_font_dir.relative_to(module_root)),
         "replaced_files": replaced,
+        "fallback": fallback_result,
         "xml_validated": xml_checked,
         "module_prop": prop_meta,
     }

@@ -354,6 +354,77 @@ def _check_outline_compatibility(paths: Sequence[Path]) -> None:
         )
 
 
+def build_cjk_fallback_font(
+    fallback_path: Path,
+    main_weight_fonts: Dict[int, Path],
+    out_path: Path,
+    strip_pua: bool = True,
+    weight_class: int = 400,
+) -> Dict[str, object]:
+    """Build a standalone CJK fallback font containing only codepoints missing from the main weights.
+
+    For every target weight (100..900) it computes fallback_cmap - main_cmap; the
+    union of those missing sets is then subsetted out of the fallback font with
+    the same PUA cleanup and UPM normalization as the main fonts. Main fonts are
+    never modified, so their glyphs and OS/2.usWeightClass stay intact.
+    """
+    pua_set = expand_ranges(PUA_RANGES) if strip_pua else set()
+
+    with TTFont(str(fallback_path), lazy=True) as fb:
+        fallback_cmap = set((fb.getBestCmap() or {}).keys())
+    fallback_cmap -= pua_set
+
+    per_weight_missing: Dict[str, int] = {}
+    union_missing: Set[int] = set()
+    for w in TARGET_WEIGHTS:
+        main_path = main_weight_fonts.get(w)
+        if main_path is None:
+            continue
+        with TTFont(str(main_path), lazy=True) as main_font:
+            main_cmap = set((main_font.getBestCmap() or {}).keys())
+        missing = fallback_cmap - main_cmap
+        per_weight_missing[str(w)] = len(missing)
+        union_missing |= missing
+
+    report: Dict[str, object] = {
+        "generated": False,
+        "source": fallback_path.name,
+        "missing_codepoints": len(union_missing),
+        "per_weight_missing": per_weight_missing,
+    }
+    if not union_missing:
+        logger.info("CJK fallback %s adds no missing codepoints; skipped.", fallback_path.name)
+        return report
+
+    base_path = main_weight_fonts.get(400) or next(iter(main_weight_fonts.values()))
+    with TTFont(str(base_path), lazy=True) as base:
+        target_upem = int(base["head"].unitsPerEm)
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    subset_font_to_codepoints(
+        fallback_path,
+        out_path,
+        keep_codepoints=union_missing,
+        exclude_codepoints=pua_set,
+        target_upem=target_upem,
+        weight_class=weight_class,
+    )
+    report.update(
+        {
+            "generated": True,
+            "output": out_path.name,
+            "upem": target_upem,
+            "weight_class": weight_class,
+        }
+    )
+    logger.info(
+        "Built CJK fallback font %s with %d missing codepoints.",
+        out_path.name,
+        len(union_missing),
+    )
+    return report
+
+
 def build_weight_fonts(
     out_dir: Path,
     work_dir: Path,

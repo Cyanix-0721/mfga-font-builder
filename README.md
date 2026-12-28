@@ -8,7 +8,7 @@
 
 - **中 / 英 / 数独立选源**：支持全套统一替换（如全部使用 MiSans），也支持混搭（例如 `中文=MiSans` + `英文=Roboto` + `数字=JetBrains Mono`），或仅替换英文/数字而保留 MFGA 默认中文兜底。
 - **多种输入方式**：
-  - 内置预设名称（`presets/fonts.json`，如 `misans`、`misans-l3`、`noto-sans-cjk-sc`、`roboto`、`inter`、`jetbrains-mono`）；
+  - 内置预设名称（`presets/fonts.json`，如 `misans`、`noto-sans-cjk-sc`、`roboto`、`inter`、`jetbrains-mono`）；MiSans L3 仅作 `cjk-fallback` 生僻字扩展（`--cjk-fallback misans-l3`），不可单独作主字体；
   - 任意 `.zip` / `.ttf` / `.otf` 直链 URL；
   - 本地目录（将字体直接放进 `fonts/cjk/`、`fonts/latin/`、`fonts/digits/`）或任意本地路径。
 - **字重自动适配**：自动识别静态多字重文件（`Thin`–`Heavy` / `100`–`900`）并映射到 MFGA 所需的 `100.ttf`–`900.ttf`；若提供可变字体（Variable Font，含 `wght` 轴），自动使用 `fontTools` 精确实例化 100–900 整百字重。
@@ -19,7 +19,8 @@
 
 | 字体 | 授权说明 | 使用方式 |
 | :--- | :--- | :--- |
-| **MiSans / MiSans L3** | 免费商用（小米） | 直接填预设 `misans` / `misans-l3` |
+| **MiSans** | 免费商用（小米） | 直接填预设 `misans` |
+| **MiSans L3** | 免费商用（小米） | 生僻字扩展，仅 Regular 单字重，不可单独作主字体；用 `--cjk-fallback misans-l3` 叠加补缺 |
 | **Google Noto Sans CJK SC** | SIL OFL 1.1 开源 | 直接填预设 `noto-sans-cjk-sc`（Android 默认中文） |
 | **Google Roboto** | Apache 2.0 / OFL 开源 | 直接填预设 `roboto`（Android 默认拉丁/数字） |
 | **Google Sans / Google Sans Flex** | SIL OFL 1.1 开源 | 从 [Google Fonts](https://fonts.google.com/specimen/Google+Sans+Flex) 或 [google/fonts](https://github.com/google/fonts/tree/main/ofl/googlesans) 下载 TTF 放入 `fonts/latin/` |
@@ -101,13 +102,27 @@ uv run --with-requirements requirements.txt python scripts/build.py \
 
 打包完成后的模块位于 `dist/` 目录，同时附带 `build-report.json` 记录字重映射与校验信息。
 
+### 5. 叠加 MiSans L3 生僻字兜底（可选）
+
+MiSans L3 只有 Regular 单字重，**不能单独当主中文字体**，只能作为生僻字 fallback：只补主字体没有的码位（`fallback_cmap - main_cmap`），不会覆盖主字体已有的字形与字重。脚本会生成独立的 `MiSansL3-Fallback.ttf`，挂到 `fonts.xml` 末尾的 `<family lang="zh">` 节点。
+
+```bash
+uv run --with-requirements requirements.txt python scripts/build.py \
+  --cjk misans \
+  --cjk-fallback misans-l3 \
+  --latin follow-cjk \
+  --digits follow-latin \
+  --module-name "MFGA MiSans + L3"
+```
+
 ## 使用 GitHub Actions 手动 CI 打包
 
 1. 将本仓库推送到你自己的 GitHub 仓库（如需使用本地字体，也可先将字体文件提交到 `fonts/cjk/`、`fonts/latin/` 或 `fonts/digits/`，注意版权许可）。
 2. 打开仓库的 **Actions** → 选择 **Build Custom MFGA Font Module** → 点击 **Run workflow**。
 3. 在表单中填写参数：
    - `mfga_source`：默认 `latest-selfuse`（自动拉取上游最新 `MFGA-SELFUSE` 资产），也可填指定 Release `.zip` 直链。
-   - `cjk_source`：填预设名（如 `misans`、`misans-l3`、`noto-sans-cjk-sc`）、`local`（读取 `fonts/cjk/`）、`keep`（不替换中文）或任意直链 URL。
+   - `cjk_source`：填预设名（如 `misans`、`noto-sans-cjk-sc`）、`local`（读取 `fonts/cjk/`）、`keep`（不替换中文）或任意直链 URL。
+   - `include_misans_l3_fallback`：勾选后追加 `--cjk-fallback misans-l3`，以 MiSans L3 只补主字体缺失的 GB18030-2022 生僻字码位（默认 false）。
    - `latin_source`：填 `follow-cjk`、预设名（如 `roboto`、`inter`、`misans`）、`local`（读取 `fonts/latin/`）或直链 URL。
    - `digits_source`：填 `follow-latin`、预设名（如 `roboto`、`jetbrains-mono`、`inter`）、`local`（读取 `fonts/digits/`）或直链 URL。
    - `strip_pua`：默认勾选（清理私用区冲突）。
@@ -120,6 +135,7 @@ uv run --with-requirements requirements.txt python scripts/build.py \
 | :--- | :--- | :--- |
 | `--mfga-source` | `latest-selfuse` | `latest-selfuse`、`latest`、直链 URL 或本地 `.zip` 路径 |
 | `--cjk` | `misans` | 预设名、`local`、`keep`、本地路径或直链 URL |
+| `--cjk-fallback` | 无 | 可选 CJK 生僻字兜底来源（如 `misans-l3`、本地路径或直链 URL）；只补主字体缺失码位，不改主字重 |
 | `--latin` | `follow-cjk` | `follow-cjk`、预设名、`local`、本地路径或直链 URL |
 | `--digits` | `follow-latin` | `follow-latin`、预设名、`local`、本地路径或直链 URL |
 | `--digits-include-punct` | `false` | 独立数字字体是否同时接管 `. , : % + -` 等数字常用符号 |

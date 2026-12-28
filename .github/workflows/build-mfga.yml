@@ -9,10 +9,15 @@ on:
         default: "latest-selfuse"
         type: string
       cjk_source:
-        description: "中文字体来源：预设名(misans/misans-l3/noto-sans-cjk-sc) / local / keep / 直链 URL"
+        description: "中文字体来源：预设名(misans/noto-sans-cjk-sc) / local / keep / 直链 URL"
         required: true
         default: "misans"
         type: string
+      include_misans_l3_fallback:
+        description: "叠加 MiSans L3 生僻字扩展（GB18030-2022，仅补主字体缺失码位）"
+        required: false
+        default: false
+        type: boolean
       latin_source:
         description: "英文字体来源：follow-cjk / 预设名(google-sans/google-sans-flex/roboto/inter/misans) / local / keep / 直链 URL"
         required: true
@@ -79,6 +84,7 @@ jobs:
           STRIP_PUA: ${{ inputs.strip_pua }}
           PREFER_VF: ${{ inputs.prefer_vf }}
           DIGITS_INCLUDE_PUNCT: ${{ inputs.digits_include_punct }}
+          INCLUDE_MISANS_L3_FALLBACK: ${{ inputs.include_misans_l3_fallback }}
         run: |
           args=(
             --mfga-source "$MFGA_SOURCE"
@@ -97,6 +103,9 @@ jobs:
           fi
           if [ "$DIGITS_INCLUDE_PUNCT" = "true" ]; then
             args+=(--digits-include-punct)
+          fi
+          if [ "$INCLUDE_MISANS_L3_FALLBACK" = "true" ]; then
+            args+=(--cjk-fallback misans-l3)
           fi
           python3 scripts/build.py "${args[@]}"
 
