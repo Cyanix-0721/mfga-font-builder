@@ -4,9 +4,11 @@
 from __future__ import annotations
 
 import logging
+import os
 import re
 import shutil
 import zipfile
+from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
@@ -20,6 +22,7 @@ from fontTools.varLib.instancer import instantiateVariableFont
 logger = logging.getLogger("mfga.font_ops")
 logging.getLogger("fontTools.subset").setLevel(logging.WARNING)
 logging.getLogger("fontTools.merge").setLevel(logging.WARNING)
+logging.getLogger("fontTools.ttLib").setLevel(logging.WARNING)
 
 TARGET_WEIGHTS: Tuple[int, ...] = (100, 200, 300, 400, 500, 600, 700, 800, 900)
 
@@ -210,16 +213,37 @@ def instantiate_vf_weights(vf_path: Path, out_dir: Path) -> Dict[int, Path]:
         min_w,
         max_w,
     )
+    with TTFont(str(vf_path), lazy=True) as vf_probe:
+        pin_axes = {
+            axis.axisTag: float(axis.defaultValue)
+            for axis in vf_probe["fvar"].axes
+            if axis.axisTag != "wght"
+        }
+    if pin_axes:
+        logger.info(
+            "Pinning non-wght axes to defaults for static output: %s",
+            {k: v for k, v in pin_axes.items()},
+        )
     mapping: Dict[int, Path] = {}
+    instantiated_by_value: Dict[float, Path] = {}
     for target in TARGET_WEIGHTS:
         clamped = max(min_w, min(max_w, float(target)))
+        if clamped in instantiated_by_value:
+            # Axis range narrower than 100..900 (e.g. Google Sans wght 400..700):
+            # targets clamped to the same value share one instantiation.
+            mapping[target] = instantiated_by_value[clamped]
+            continue
         out_path = out_dir / f"{target}.ttf"
+        logger.info("Instantiating %s at wght=%s (target %s)", vf_path.name, clamped, target)
         with TTFont(str(vf_path)) as vf:
-            inst = instantiateVariableFont(vf, {"wght": clamped}, inplace=False)
+            inst = instantiateVariableFont(
+                vf, {**pin_axes, "wght": clamped}, inplace=False
+            )
             if "OS/2" in inst:
                 inst["OS/2"].usWeightClass = target
             inst.save(str(out_path))
         mapping[target] = out_path
+        instantiated_by_value[clamped] = out_path
     return mapping
 
 
@@ -433,140 +457,182 @@ def build_weight_fonts(
     digits_weights: Optional[Dict[int, Path]],
     strip_pua: bool = True,
     digits_include_punct: bool = False,
+    max_workers: Optional[int] = None,
 ) -> Dict[str, object]:
     """Produce final 100.ttf..900.ttf files by copying or subset-merging CJK/Latin/Digits."""
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    pua_set = expand_ranges(PUA_RANGES) if strip_pua else set()
     digits_set = set(DIGITS_BASE_CODEPOINTS)
     if digits_include_punct:
         digits_set |= DIGITS_PUNCT_CODEPOINTS
     latin_set = expand_ranges(LATIN_RANGES) - digits_set
+    pua_set = expand_ranges(PUA_RANGES) if strip_pua else set()
 
-    report: Dict[str, object] = {
+    tasks = [
+        {
+            "w": w,
+            "out_dir": out_dir,
+            "work_dir": work_dir,
+            "cjk_p": cjk_weights[w] if cjk_weights else None,
+            "lat_p": latin_weights[w] if latin_weights else None,
+            "dig_p": digits_weights[w] if digits_weights else None,
+            "strip_pua": strip_pua,
+            "digits_set": digits_set,
+            "latin_set": latin_set,
+            "pua_set": pua_set,
+        }
+        for w in TARGET_WEIGHTS
+    ]
+
+    workers = max_workers or min(4, os.cpu_count() or 1)
+    weights_report: Dict[str, object] = {}
+    if workers > 1:
+        logger.info("Building %d weight fonts in parallel with %d workers", len(tasks), workers)
+        with ProcessPoolExecutor(max_workers=workers) as pool:
+            for w, info in pool.map(_build_single_weight, tasks):
+                weights_report[str(w)] = info
+                logger.info("Finished weight %s (%s)", w, info.get("strategy"))
+    else:
+        for task in tasks:
+            w, info = _build_single_weight(task)
+            weights_report[str(w)] = info
+            logger.info("Finished weight %s (%s)", w, info.get("strategy"))
+
+    return {
         "strip_pua": strip_pua,
         "digits_include_punct": digits_include_punct,
-        "weights": {},
+        "max_workers": workers,
+        "weights": {str(w): weights_report[str(w)] for w in TARGET_WEIGHTS},
     }
 
-    for w in TARGET_WEIGHTS:
-        cjk_p = cjk_weights[w] if cjk_weights else None
-        lat_p = latin_weights[w] if latin_weights else None
-        dig_p = digits_weights[w] if digits_weights else None
 
-        final_path = out_dir / f"{w}.ttf"
-        tmp_dir = work_dir / f"merge_{w}"
-        tmp_dir.mkdir(parents=True, exist_ok=True)
+def _build_single_weight(task: Dict[str, object]) -> Tuple[int, Dict[str, object]]:
+    """Build one target weight font (100..900); safe to run in a worker process."""
+    w = int(task["w"])
+    out_dir = Path(task["out_dir"])
+    work_dir = Path(task["work_dir"])
+    cjk_p = task["cjk_p"]
+    lat_p = task["lat_p"]
+    dig_p = task["dig_p"]
+    strip_pua = bool(task["strip_pua"])
+    pua_set = set(task["pua_set"])
+    digits_set = set(task["digits_set"])
+    latin_set = set(task["latin_set"])
 
-        # Case 1: Single unified source (e.g. CJK == Latin == Digits, or only one role supplied)
-        distinct_sources = {p.resolve() for p in (cjk_p, lat_p, dig_p) if p is not None}
-        if len(distinct_sources) == 1:
-            src = next(p for p in (cjk_p, lat_p, dig_p) if p is not None)
-            if cjk_p is None:
-                # Latin-only / Digits-only mode (CJK=keep): restrict to Latin+Digits so MFGA handles CJK
-                keep = set()
-                if lat_p is not None:
-                    keep |= latin_set | digits_set
-                elif dig_p is not None:
-                    keep |= digits_set
-                subset_font_to_codepoints(
-                    src,
-                    final_path,
-                    keep_codepoints=keep,
-                    exclude_codepoints=pua_set,
-                    weight_class=w,
-                )
-                report["weights"][str(w)] = {
-                    "strategy": "single-subset",
-                    "source": src.name,
-                }
-            else:
-                # Full font replacement (e.g. MiSans for CJK+Latin+Digits)
-                with TTFont(str(src)) as font:
-                    pua_removed = strip_pua_from_font(font) if strip_pua else 0
-                    if "OS/2" in font:
-                        font["OS/2"].usWeightClass = w
-                    font.save(str(final_path))
-                report["weights"][str(w)] = {
-                    "strategy": "direct-copy",
-                    "source": src.name,
-                    "pua_mappings_removed": pua_removed,
-                }
-            continue
+    logger.info("Building weight %d (cjk=%s, latin=%s, digits=%s)",
+                w,
+                cjk_p.name if cjk_p else "keep",
+                lat_p.name if lat_p else "keep",
+                dig_p.name if dig_p else "keep")
+    final_path = out_dir / f"{w}.ttf"
+    tmp_dir = work_dir / f"merge_{w}"
+    tmp_dir.mkdir(parents=True, exist_ok=True)
 
-        # Case 2: Multi-source mix -> subset non-overlapping ranges + normalize UPM + merge
-        merge_inputs: List[Path] = []
-        raw_sources = [p for p in (cjk_p, lat_p, dig_p) if p is not None]
-        _check_outline_compatibility(raw_sources)
-
-        # Choose base UPM from CJK font if present, else Latin font
-        base_for_upem = cjk_p or lat_p or dig_p
-        with TTFont(str(base_for_upem), lazy=True) as bf:
-            target_upem = int(bf["head"].unitsPerEm)
-
-        if dig_p is not None and (lat_p is None or dig_p.resolve() != lat_p.resolve()):
-            dig_sub = tmp_dir / "digits.ttf"
+    # Case 1: Single unified source (e.g. CJK == Latin == Digits, or only one role supplied)
+    distinct_sources = {p.resolve() for p in (cjk_p, lat_p, dig_p) if p is not None}
+    if len(distinct_sources) == 1:
+        src = next(p for p in (cjk_p, lat_p, dig_p) if p is not None)
+        if cjk_p is None:
+            # Latin-only / Digits-only mode (CJK=keep): restrict to Latin+Digits so MFGA handles CJK
+            keep = set()
+            if lat_p is not None:
+                keep |= latin_set | digits_set
+            elif dig_p is not None:
+                keep |= digits_set
             subset_font_to_codepoints(
-                dig_p,
-                dig_sub,
-                keep_codepoints=digits_set,
+                src,
+                final_path,
+                keep_codepoints=keep,
                 exclude_codepoints=pua_set,
-                target_upem=target_upem,
                 weight_class=w,
             )
-            merge_inputs.append(dig_sub)
-
-        if lat_p is not None and (cjk_p is None or lat_p.resolve() != cjk_p.resolve()):
-            lat_keep = set(latin_set)
-            if dig_p is None or dig_p.resolve() == lat_p.resolve():
-                lat_keep |= digits_set
-            lat_sub = tmp_dir / "latin.ttf"
-            subset_font_to_codepoints(
-                lat_p,
-                lat_sub,
-                keep_codepoints=lat_keep,
-                exclude_codepoints=pua_set,
-                target_upem=target_upem,
-                weight_class=w,
-            )
-            merge_inputs.append(lat_sub)
-
-        if cjk_p is not None:
-            cjk_exclude = set(pua_set)
-            if lat_p is not None and lat_p.resolve() != cjk_p.resolve():
-                cjk_exclude |= latin_set
-            if dig_p is not None and dig_p.resolve() != cjk_p.resolve():
-                cjk_exclude |= digits_set
-            cjk_sub = tmp_dir / "cjk.ttf"
-            subset_font_to_codepoints(
-                cjk_p,
-                cjk_sub,
-                keep_codepoints=None,
-                exclude_codepoints=cjk_exclude,
-                target_upem=target_upem,
-                weight_class=w,
-            )
-            merge_inputs.append(cjk_sub)
-
-        if len(merge_inputs) == 1:
-            shutil.copy2(merge_inputs[0], final_path)
-        else:
-            # Put CJK (or base) first so metrics/metadata come from the primary font
-            ordered = list(reversed(merge_inputs))
-            merge_opts = MergeOptions()
-            merge_opts.drop_tables = ["vhea", "vmtx", "VORG", "DSIG"]
-            merger = Merger(options=merge_opts)
-            merged = merger.merge([str(p) for p in ordered])
-            if "OS/2" in merged:
-                merged["OS/2"].usWeightClass = w
-            merged.save(str(final_path))
-
-        report["weights"][str(w)] = {
-            "strategy": "subset-merge",
-            "upem": target_upem,
-            "cjk": cjk_p.name if cjk_p else "keep",
-            "latin": lat_p.name if lat_p else "keep",
-            "digits": dig_p.name if dig_p else "keep",
+            return w, {
+                "strategy": "single-subset",
+                "source": src.name,
+            }
+        # Full font replacement (e.g. MiSans for CJK+Latin+Digits)
+        with TTFont(str(src)) as font:
+            pua_removed = strip_pua_from_font(font) if strip_pua else 0
+            if "OS/2" in font:
+                font["OS/2"].usWeightClass = w
+            font.save(str(final_path))
+        return w, {
+            "strategy": "direct-copy",
+            "source": src.name,
+            "pua_mappings_removed": pua_removed,
         }
 
-    return report
+    # Case 2: Multi-source mix -> subset non-overlapping ranges + normalize UPM + merge
+    merge_inputs: List[Path] = []
+    raw_sources = [p for p in (cjk_p, lat_p, dig_p) if p is not None]
+    _check_outline_compatibility(raw_sources)
+
+    # Choose base UPM from CJK font if present, else Latin font
+    base_for_upem = cjk_p or lat_p or dig_p
+    with TTFont(str(base_for_upem), lazy=True) as bf:
+        target_upem = int(bf["head"].unitsPerEm)
+
+    if dig_p is not None and (lat_p is None or dig_p.resolve() != lat_p.resolve()):
+        dig_sub = tmp_dir / "digits.ttf"
+        subset_font_to_codepoints(
+            dig_p,
+            dig_sub,
+            keep_codepoints=digits_set,
+            exclude_codepoints=pua_set,
+            target_upem=target_upem,
+            weight_class=w,
+        )
+        merge_inputs.append(dig_sub)
+
+    if lat_p is not None and (cjk_p is None or lat_p.resolve() != cjk_p.resolve()):
+        lat_keep = set(latin_set)
+        if dig_p is None or dig_p.resolve() == lat_p.resolve():
+            lat_keep |= digits_set
+        lat_sub = tmp_dir / "latin.ttf"
+        subset_font_to_codepoints(
+            lat_p,
+            lat_sub,
+            keep_codepoints=lat_keep,
+            exclude_codepoints=pua_set,
+            target_upem=target_upem,
+            weight_class=w,
+        )
+        merge_inputs.append(lat_sub)
+
+    if cjk_p is not None:
+        cjk_exclude = set(pua_set)
+        if lat_p is not None and lat_p.resolve() != cjk_p.resolve():
+            cjk_exclude |= latin_set
+        if dig_p is not None and dig_p.resolve() != cjk_p.resolve():
+            cjk_exclude |= digits_set
+        cjk_sub = tmp_dir / "cjk.ttf"
+        subset_font_to_codepoints(
+            cjk_p,
+            cjk_sub,
+            keep_codepoints=None,
+            exclude_codepoints=cjk_exclude,
+            target_upem=target_upem,
+            weight_class=w,
+        )
+        merge_inputs.append(cjk_sub)
+
+    if len(merge_inputs) == 1:
+        shutil.copy2(merge_inputs[0], final_path)
+    else:
+        # Put CJK (or base) first so metrics/metadata come from the primary font
+        ordered = list(reversed(merge_inputs))
+        merge_opts = MergeOptions()
+        merge_opts.drop_tables = ["vhea", "vmtx", "VORG", "DSIG"]
+        merger = Merger(options=merge_opts)
+        merged = merger.merge([str(p) for p in ordered])
+        if "OS/2" in merged:
+            merged["OS/2"].usWeightClass = w
+        merged.save(str(final_path))
+
+    return w, {
+        "strategy": "subset-merge",
+        "upem": target_upem,
+        "cjk": cjk_p.name if cjk_p else "keep",
+        "latin": lat_p.name if lat_p else "keep",
+        "digits": dig_p.name if dig_p else "keep",
+    }

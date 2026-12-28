@@ -196,5 +196,86 @@ class TestCjkFallback(unittest.TestCase):
         self.assertIn("不可单独作主字体", l3["description"])
 
 
+class TestVariableFontInstantiation(unittest.TestCase):
+    def test_narrow_wght_axis_reuses_clamped_instances(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            vf_path = Path(td) / "NarrowAxis-VF.ttf"
+            fb = FontBuilder(1000, isTTF=True)
+            glyph_order = [".notdef", "uni0041"]
+            fb.setupGlyphOrder(glyph_order)
+            fb.setupCharacterMap({0x41: "uni0041"})
+
+            pen = TTGlyphPen(None)
+            fb.setupGlyf({".notdef": pen.glyph(), "uni0041": pen.glyph()})
+            fb.setupHorizontalMetrics({".notdef": (500, 0), "uni0041": (500, 0)})
+            fb.setupHorizontalHeader(ascent=800, descent=-200)
+            fb.setupNameTable({"familyName": "NarrowAxis", "styleName": "Regular"})
+            fb.setupOS2(
+                sTypoAscender=800,
+                sTypoDescender=-200,
+                usWinAscent=800,
+                usWinDescent=200,
+                usWeightClass=400,
+            )
+            fb.setupPost()
+            font = fb.font
+            from fontTools.ttLib import newTable
+
+            fvar = newTable("fvar")
+            from fontTools.ttLib.tables._f_v_a_r import Axis
+
+            axis = Axis()
+            axis.axisTag = "wght"
+            axis.minValue = 400.0
+            axis.defaultValue = 400.0
+            axis.maxValue = 700.0
+            axis.flags = 0
+            axis.axisNameID = 256
+            opsz = Axis()
+            opsz.axisTag = "opsz"
+            opsz.minValue = 10.0
+            opsz.defaultValue = 14.0
+            opsz.maxValue = 40.0
+            opsz.flags = 0
+            opsz.axisNameID = 257
+            fvar.axes = [axis, opsz]
+            fvar.instances = []
+            font["fvar"] = fvar
+            font.save(str(vf_path))
+
+            mapping = font_ops.instantiate_vf_weights(vf_path, Path(td) / "out")
+            self.assertEqual(mapping[100], mapping[400])
+            self.assertEqual(mapping[200], mapping[400])
+            self.assertEqual(mapping[300], mapping[400])
+            self.assertEqual(mapping[800], mapping[700])
+            self.assertEqual(mapping[900], mapping[700])
+            self.assertEqual(len({p.resolve() for p in mapping.values()}), 4)
+            with TTFont(str(mapping[400])) as inst:
+                self.assertNotIn("fvar", inst)
+
+
+class TestParallelWeightBuild(unittest.TestCase):
+    def test_parallel_matches_serial_results(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            cjk_w = {}
+            lat_w = {}
+            for w in font_ops.TARGET_WEIGHTS:
+                cp = d / f"cjk{w}.ttf"
+                lp = d / f"lat{w}.ttf"
+                _write_test_font(cp, [0x4E00, 0x41], w)
+                _write_test_font(lp, [0x41, 0x42], w)
+                cjk_w[w] = cp
+                lat_w[w] = lp
+
+            r_ser = font_ops.build_weight_fonts(d / "ser", d / "wser", cjk_w, lat_w, None, max_workers=1)
+            r_par = font_ops.build_weight_fonts(d / "par", d / "wpar", cjk_w, lat_w, None, max_workers=4)
+            self.assertEqual(set(r_ser["weights"].keys()), set(r_par["weights"].keys()))
+            for w in font_ops.TARGET_WEIGHTS:
+                with TTFont(str(d / "ser" / f"{w}.ttf")) as a, TTFont(str(d / "par" / f"{w}.ttf")) as b:
+                    self.assertEqual(a["OS/2"].usWeightClass, b["OS/2"].usWeightClass)
+                    self.assertEqual(a.getBestCmap(), b.getBestCmap())
+
+
 if __name__ == "__main__":
     unittest.main()

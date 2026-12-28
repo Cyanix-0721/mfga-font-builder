@@ -75,4 +75,4 @@ uv run --with-requirements requirements.txt python -m unittest discover -s tests
 - **合并 `vhea`/`vmtx` 报错**：CJK 字体与拉丁字体竖排表不一致时 `fontTools.merge.Merger` 会触发 `TypeError`，已在 `scripts/font_ops.py` 通过 `drop_tables=["vhea", "vmtx", "VORG", "DSIG"]` 规避。
 - **PUA 冲突**：主字体若保留私用区码位会覆盖 MFGA 内置 `Private-UseTest.ttf` / `ZUno-Number.ttf`，默认开启清理（可用 `--keep-pua` 关闭）。
 - **防止在线更新覆盖**：默认移除 `module.prop` 中的 `updateJson`（可用 `--keep-update-json` 保留）。
-- **Google Sans Flex 额外轴**：目前仅按 `wght` 实例化，如需固定 `ROND` / `opsz` / `GRAD` 等轴，可在 `scripts/font_ops.py` 增加轴参数传入。
+- **VF 非 `wght` 轴固定为默认值**：实例化时除 `wght` 外的轴（如 `opsz` / `GRAD` / `ROND`）统一固定到 `defaultValue`，输出纯静态字体；同一目标字重 clamp 到相同 `wght` 时复用同一次实例化。`100.ttf`–`900.ttf` 采用最多 4 进程并行构建（`build_weight_fonts(max_workers=...)` 可调）。如需为 `ROND` 等轴指定非默认值，可在 `scripts/font_ops.py` 的 `pin_axes` 中覆盖。
