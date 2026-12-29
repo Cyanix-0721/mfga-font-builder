@@ -282,6 +282,9 @@ def _build_subtitle_lines(
     fb = inputs_summary.get("cjk_fallback")
     if fb and str(fb).lower() not in {"none", "keep", ""}:
         parts.append(f"Fallback: {fb}")
+    vf_axes = inputs_summary.get("vf_axes")
+    if vf_axes and str(vf_axes).strip():
+        parts.append(f"Axes: {vf_axes}")
     if vf_layers:
         layer_labels: List[str] = []
         for layer in vf_layers:

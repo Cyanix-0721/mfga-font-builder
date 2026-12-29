@@ -142,6 +142,7 @@ uv run --with-requirements requirements.txt python scripts/build.py \
    - `digits_source` / `custom_digits_url`：下拉选 `follow-latin`、`follow-cjk`、预设名（`google-sans-flex`、`google-sans`、`roboto`、`jetbrains-mono`、`inter`、`sn-pro`、`geist`、`maple-mono`、`misans`）、`local` 或 `keep`；如需自定义直链，填在 `custom_digits_url`。
    - `module_name`：留空或填 `auto`（默认）时按所选字体组合自动生成（如 `MFGA MiSans + MiSans L3 + Google Sans Flex`），也可手动填写自定义名称；构建摘要会同步写入 `module.prop` 的 `description`。
    - `prefer_vf`：默认勾选（所选字体源均为 VF 时直接输出真 VF 模块并改写 `fonts.xml`）。
+   - `vf_axes`：选填，自定义非 `wght` 可变轴坐标（如给 `google-sans-flex` 开圆角填 `ROND=100`，或按角色写 `latin:ROND=100;digits:ROND=0`；不含该轴的字体会自动忽略）。
    - `strip_pua`：默认勾选（清理私用区冲突）。
    - `publish_release`：勾选后会自动创建 GitHub Release 并挂载打包好的 `.zip`（默认仅作为 Workflow Artifact 保留）。
 4. 运行完成后，在当前 Workflow Run 页面的 **Artifacts** 区域下载模块 `.zip` 与独立的 `preview.png` 样本预览图（若勾选 `publish_release`，预览图也会直接显示在 Release 说明里）。
@@ -158,6 +159,7 @@ uv run --with-requirements requirements.txt python scripts/build.py \
 | `--digits-include-punct` | `false` | 独立数字字体是否同时接管 `. , : % + -` 等数字常用符号 |
 | `--prefer-vf` | `false`（CI 默认 `true`） | 当目录内同时存在静态字重和可变字体时，优先使用可变字体（静态模式下按命名实例映射坐标） |
 | `--output-vf` | `false`（CI 随 `prefer_vf` 默认开启） | 开启通用分层挂载并改写 `fonts.xml`：支持全 VF、VF+静态混搭（如霞鹜文楷 + SN Pro）及 OTF+TTF 混搭，静态层按实际字重去重输出；取消勾选则输出传统静态 `100.ttf`–`900.ttf`（供 WebUI 符号上色使用） |
+| `--vf-axes` | 无 | 自定义非 `wght` 可变轴（如 `ROND=100,opsz=18` 或 `latin:ROND=100;digits:ROND=0`；也可分角色用 `--cjk-axes`、`--latin-axes`、`--digits-axes`） |
 | `--keep-pua` | `false` | 保留主字体原有私用区（PUA）码位（默认自动清理） |
 | `--module-name` | `auto` | 写入 `module.prop` 的模块显示名称（`auto` 或留空时按实际组合自动命名） |
 | `--module-description` | 自动摘要 | 可选覆盖 `module.prop` 的 `description`（默认写入 `[VF/Static] CJK / Latin / Digits / Base` 单行摘要） |

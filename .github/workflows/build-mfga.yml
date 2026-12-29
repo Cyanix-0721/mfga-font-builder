@@ -114,6 +114,11 @@ on:
         required: false
         default: true
         type: boolean
+      vf_axes:
+        description: "自定义非 wght 可变轴（选填，如 ROND=100,opsz=18 或 latin:ROND=100;digits:ROND=0；仅对含该轴的 VF 生效）"
+        required: false
+        default: ""
+        type: string
       strip_pua:
         description: "自动清理主字体 PUA 私用区码位（推荐勾选，避免覆盖 MFGA 图标）"
         required: false
@@ -163,6 +168,7 @@ jobs:
           MODULE_NAME: ${{ inputs.module_name }}
           STRIP_PUA: ${{ inputs.strip_pua }}
           PREFER_VF: ${{ inputs.prefer_vf }}
+          VF_AXES: ${{ inputs.vf_axes }}
           DIGITS_INCLUDE_PUNCT: ${{ inputs.digits_include_punct }}
           CJK_FALLBACK_SOURCE: ${{ inputs.cjk_fallback_source }}
           CUSTOM_CJK_FALLBACK_URL: ${{ inputs.custom_cjk_fallback_url }}
@@ -188,6 +194,10 @@ jobs:
           fi
           if [ "$PREFER_VF" = "true" ]; then
             args+=(--prefer-vf --output-vf)
+          fi
+          VF_AXES_VAL="$(trim "$VF_AXES")"
+          if [ -n "$VF_AXES_VAL" ]; then
+            args+=(--vf-axes "$VF_AXES_VAL")
           fi
           if [ "$DIGITS_INCLUDE_PUNCT" = "true" ]; then
             args+=(--digits-include-punct)

@@ -73,6 +73,7 @@ def _write_test_vf(
     instances: list[tuple[str, float]] | None = None,
     extra_axes: list[tuple[str, float, float, float]] | None = None,
     with_stat: bool = False,
+    extra_axis_deltas: dict[str, tuple[int, int]] | None = None,
 ) -> None:
     """Write a minimal valid variable TrueType font with movable gvar deltas on wght."""
     glyph_names = [".notdef"] + [f"uni{cp:04X}" for cp in codepoints]
@@ -140,10 +141,18 @@ def _write_test_vf(
     for name in glyph_names:
         if name == ".notdef":
             continue
-        gvar.variations[name] = [
+        vars_list = [
             TupleVariation({"wght": (-1.0, -1.0, 0.0)}, [(-80, 0)] * 4 + [(0, 0)] * 4),
             TupleVariation({"wght": (0.0, 1.0, 1.0)}, [(80, 0)] * 4 + [(0, 0)] * 4),
         ]
+        for tag, mn, df, mx in extra_axes or []:
+            if extra_axis_deltas and tag in extra_axis_deltas:
+                dx, dy = extra_axis_deltas[tag]
+                if mx > df:
+                    vars_list.append(TupleVariation({tag: (0.0, 1.0, 1.0)}, [(dx, dy)] * 4 + [(0, 0)] * 4))
+                elif mn < df:
+                    vars_list.append(TupleVariation({tag: (-1.0, -1.0, 0.0)}, [(-dx, -dy)] * 4 + [(0, 0)] * 4))
+        gvar.variations[name] = vars_list
     font["gvar"] = gvar
 
     if with_stat and instances:
@@ -1251,6 +1260,123 @@ class TestHybridLayeredMode(unittest.TestCase):
                 digits_label="LXGW WenKai",
                 mfga_version="1717180006",
             ).startswith("[Static-Layered] ")
+        )
+
+
+class TestCustomVfAxes(unittest.TestCase):
+    def test_parse_vf_axes_spec_and_role_scoped(self) -> None:
+        self.assertEqual(font_ops.parse_vf_axes_spec(""), {})
+        self.assertEqual(
+            font_ops.parse_vf_axes_spec("ROND=100, opsz=18.5"),
+            {"ROND": 100.0, "opsz": 18.5},
+        )
+        g, r = font_ops.parse_role_vf_axes("GRAD=10, latin:ROND=100,opsz=20; digits:ROND=0")
+        self.assertEqual(g, {"GRAD": 10.0})
+        self.assertEqual(r, {"latin": {"ROND": 100.0, "opsz": 20.0}, "digits": {"ROND": 0.0}})
+
+        for bad in ("wght=500", "ROND", "TOOLONGTAG=1", "ROND=nan", "ROND=inf"):
+            with self.assertRaises(ValueError, msg=bad):
+                font_ops.parse_vf_axes_spec(bad)
+        with self.assertRaises(ValueError):
+            font_ops.parse_role_vf_axes("emoji:ROND=100")
+
+    def test_prepare_single_vf_applies_custom_axes_clamps_and_ignores_unknown(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            src = d / "Flex-VF.ttf"
+            _write_test_vf(
+                src,
+                [0x41, 0x30],
+                extra_axes=[("ROND", 0.0, 0.0, 100.0), ("opsz", 8.0, 18.0, 144.0)],
+                extra_axis_deltas={"ROND": (0, 60)},
+            )
+            dst_def = d / "default.ttf"
+            dst_rnd = d / "rounded.ttf"
+            font_ops.prepare_single_vf(src, dst_def)
+            rep = font_ops.prepare_single_vf(
+                src, dst_rnd, custom_axes={"ROND": 150.0, "opsz": 24.0, "FOOB": 1.0}
+            )
+            self.assertEqual(rep["custom_axes_applied"], {"ROND": 100.0, "opsz": 24.0})
+            self.assertEqual(rep["custom_axes_ignored"], ["FOOB"])
+            with TTFont(str(dst_def)) as f0, TTFont(str(dst_rnd)) as f1:
+                self.assertEqual([a.axisTag for a in f1["fvar"].axes], ["wght"])
+                gn = f0.getBestCmap()[0x41]
+                c0 = list(instantiateVariableFont(f0, {"wght": 400.0}, inplace=False)["glyf"][gn].getCoordinates(f0["glyf"])[0])
+                c1 = list(instantiateVariableFont(f1, {"wght": 400.0}, inplace=False)["glyf"][gn].getCoordinates(f1["glyf"])[0])
+                self.assertNotEqual(c0, c1)
+                self.assertEqual(max(abs(b[1] - a[1]) for a, b in zip(c0, c1)), 60)
+
+    def test_same_vf_source_with_different_role_axes_splits_layers(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            src = d / "Flex-VF.ttf"
+            _write_test_vf(
+                src,
+                [0x41, 0x30],
+                extra_axes=[("ROND", 0.0, 0.0, 100.0)],
+                extra_axis_deltas={"ROND": (0, 50)},
+            )
+            lat_spec, _ = font_ops.resolve_role_layer("latin", src, d / "work", custom_axes={"ROND": 100.0})
+            dig_spec, _ = font_ops.resolve_role_layer("digits", src, d / "work", custom_axes={"ROND": 0.0})
+            layers, _rep = font_ops.build_layered_fonts(
+                d / "out",
+                cjk_layer=None,
+                latin_layer=lat_spec,
+                digits_layer=dig_spec,
+            )
+            self.assertEqual([l["filename"] for l in layers], ["CustomDigits-VF.ttf", "CustomLatin-VF.ttf"])
+            with TTFont(str(layers[0]["path"])) as fd, TTFont(str(layers[1]["path"])) as fl:
+                id0 = instantiateVariableFont(fd, {"wght": 400.0}, inplace=False)
+                il1 = instantiateVariableFont(fl, {"wght": 400.0}, inplace=False)
+                # Verify coordinate deltas differ (use '0' in digits vs 'A' in latin, same base shape)
+                c_dig = list(id0["glyf"][id0.getBestCmap()[0x30]].getCoordinates(id0["glyf"])[0])
+                c_lat = list(il1["glyf"][il1.getBestCmap()[0x41]].getCoordinates(il1["glyf"])[0])
+                self.assertEqual(max(b[1] - a[1] for a, b in zip(c_dig, c_lat)), 50)
+
+    def test_instantiate_vf_weights_honors_custom_axes_in_static_mode(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            src = d / "Flex-VF.ttf"
+            _write_test_vf(
+                src,
+                [0x41],
+                extra_axes=[("ROND", 0.0, 0.0, 100.0)],
+                extra_axis_deltas={"ROND": (0, 40)},
+            )
+            m0 = font_ops.instantiate_vf_weights(src, d / "def")
+            m1 = font_ops.instantiate_vf_weights(src, d / "rnd", custom_axes={"ROND": 100.0})
+            with TTFont(str(m0[400])) as f0, TTFont(str(m1[400])) as f1:
+                gn = f0.getBestCmap()[0x41]
+                c0 = list(f0["glyf"][gn].getCoordinates(f0["glyf"])[0])
+                c1 = list(f1["glyf"][gn].getCoordinates(f1["glyf"])[0])
+                self.assertEqual(max(b[1] - a[1] for a, b in zip(c0, c1)), 40)
+
+    def test_workflow_vf_axes_input_and_description_summary(self) -> None:
+        wf_text = (REPO_ROOT / ".github" / "workflows" / "build-mfga.yml").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("vf_axes:", wf_text)
+        self.assertIn("--vf-axes", wf_text)
+        desc = build_cli.build_module_description(
+            build_mode="variable-font",
+            cjk_label="MiSans",
+            cjk_fallback_label=None,
+            latin_label="Google Sans Flex",
+            digits_label="Google Sans Flex",
+            mfga_version="1717180006",
+            axes_summary="ROND=100",
+        )
+        self.assertEqual(
+            desc,
+            "[VF] CJK: MiSans | Latin/Digits: Google Sans Flex | Axes: ROND=100 | Base: MFGA 1717180006",
+        )
+        self.assertEqual(
+            build_cli.format_applied_axes_summary({"latin": {"ROND": 100.0}, "digits": {"ROND": 0.0}}),
+            "latin:ROND=100, digits:ROND=0",
+        )
+        self.assertEqual(
+            build_cli.format_applied_axes_summary({"latin": {"ROND": 100.0}, "digits": {"ROND": 100.0}}),
+            "ROND=100",
         )
 
 

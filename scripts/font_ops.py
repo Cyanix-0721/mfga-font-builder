@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import os
 import re
 import shutil
@@ -389,7 +390,123 @@ def pick_best_static_mapping(static_fonts: Sequence[Path]) -> Dict[int, Path]:
     return mapping
 
 
-def instantiate_vf_weights(vf_path: Path, out_dir: Path) -> Dict[int, Path]:
+def parse_vf_axes_spec(spec: Optional[str]) -> Dict[str, float]:
+    """Parse comma/semicolon-separated TAG=VALUE pairs for non-wght VF axes."""
+    if not spec or not spec.strip():
+        return {}
+    result: Dict[str, float] = {}
+    for raw in re.split(r"[,;]+", spec):
+        token = raw.strip()
+        if not token:
+            continue
+        if "=" not in token:
+            raise ValueError(f"Invalid VF axis token {token!r}; expected TAG=VALUE.")
+        tag_raw, val_raw = token.split("=", 1)
+        tag = tag_raw.strip()
+        if not (1 <= len(tag) <= 4) or not all(33 <= ord(c) <= 126 for c in tag):
+            raise ValueError(f"Invalid VF axis tag {tag!r}; expected 1-4 printable ASCII chars.")
+        if tag.lower() == "wght":
+            raise ValueError(
+                "Cannot pin 'wght' axis via custom VF axes; weight is controlled automatically."
+            )
+        try:
+            val = float(val_raw.strip())
+        except ValueError as exc:
+            raise ValueError(f"Invalid numeric value for VF axis {tag!r}: {val_raw!r}") from exc
+        if not math.isfinite(val):
+            raise ValueError(f"VF axis value for {tag!r} must be finite: {val_raw!r}")
+        result[tag] = val
+    return result
+
+
+def parse_role_vf_axes(
+    spec: Optional[str],
+) -> Tuple[Dict[str, float], Dict[str, Dict[str, float]]]:
+    """Parse global or role-scoped VF axes (e.g. 'ROND=100' or 'latin:ROND=100,opsz=18;digits:ROND=0')."""
+    if not spec or not spec.strip():
+        return {}, {}
+    valid_roles = {"cjk", "latin", "digits"}
+    global_axes: Dict[str, float] = {}
+    role_axes: Dict[str, Dict[str, float]] = {}
+
+    for clause in spec.split(";"):
+        clause = clause.strip()
+        if not clause:
+            continue
+        current_role: Optional[str] = None
+        for token in clause.split(","):
+            token = token.strip()
+            if not token:
+                continue
+            if ":" in token:
+                role_raw, kv = token.split(":", 1)
+                role = role_raw.strip().lower()
+                if role not in valid_roles:
+                    raise ValueError(
+                        f"Unknown role {role_raw!r} in VF axes spec; expected one of {sorted(valid_roles)}."
+                    )
+                current_role = role
+                parsed = parse_vf_axes_spec(kv)
+                role_axes.setdefault(role, {}).update(parsed)
+            else:
+                parsed = parse_vf_axes_spec(token)
+                if current_role is not None:
+                    role_axes.setdefault(current_role, {}).update(parsed)
+                else:
+                    global_axes.update(parsed)
+    return global_axes, role_axes
+
+
+def _resolve_vf_pin_axes(
+    font: TTFont,
+    custom_axes: Optional[Dict[str, float]] = None,
+    font_label: str = "",
+) -> Tuple[Dict[str, float], Dict[str, float], List[str]]:
+    """Build non-wght pinning coordinates with validation, clamping, and unknown-axis warnings."""
+    axes_by_tag = {
+        axis.axisTag: axis
+        for axis in font["fvar"].axes
+        if axis.axisTag != "wght"
+    }
+    pin_axes = {tag: float(axis.defaultValue) for tag, axis in axes_by_tag.items()}
+    applied: Dict[str, float] = {}
+    ignored: List[str] = []
+    label = font_label or "VF"
+
+    for tag, raw_val in (custom_axes or {}).items():
+        if tag.lower() == "wght":
+            raise ValueError(
+                "Cannot pin 'wght' axis via custom VF axes; weight is controlled automatically."
+            )
+        if tag not in axes_by_tag:
+            logger.warning("VF %s does not define axis %r; ignoring.", label, tag)
+            ignored.append(tag)
+            continue
+        axis = axes_by_tag[tag]
+        min_v, max_v = float(axis.minValue), float(axis.maxValue)
+        val = float(raw_val)
+        clamped = max(min_v, min(max_v, val))
+        if abs(clamped - val) > 1e-6:
+            logger.warning(
+                "Clamping VF %s axis %s from %s to valid range [%s, %s] -> %s",
+                label,
+                tag,
+                val,
+                min_v,
+                max_v,
+                clamped,
+            )
+        pin_axes[tag] = clamped
+        applied[tag] = clamped
+
+    return pin_axes, applied, ignored
+
+
+def instantiate_vf_weights(
+    vf_path: Path,
+    out_dir: Path,
+    custom_axes: Optional[Dict[str, float]] = None,
+) -> Dict[int, Path]:
     """Instantiate a variable font with a wght axis into static 100..900 .ttf files."""
     out_dir.mkdir(parents=True, exist_ok=True)
     min_w, max_w = get_wght_axis_bounds(vf_path)
@@ -400,16 +517,15 @@ def instantiate_vf_weights(vf_path: Path, out_dir: Path) -> Dict[int, Path]:
         max_w,
     )
     with TTFont(str(vf_path), lazy=True) as vf_probe:
-        pin_axes = {
-            axis.axisTag: float(axis.defaultValue)
-            for axis in vf_probe["fvar"].axes
-            if axis.axisTag != "wght"
-        }
+        pin_axes, applied, _ignored = _resolve_vf_pin_axes(
+            vf_probe, custom_axes=custom_axes, font_label=vf_path.name
+        )
         anchors = _extract_named_wght_anchors(vf_probe)
     if pin_axes:
         logger.info(
-            "Pinning non-wght axes to defaults for static output: %s",
+            "Pinning non-wght axes for static output: %s%s",
             {k: v for k, v in pin_axes.items()},
+            f" (custom: {applied})" if applied else "",
         )
     use_anchors = (
         len(anchors) >= 2
@@ -448,6 +564,7 @@ def resolve_role_weights(
     input_path: Path,
     work_dir: Path,
     prefer_vf: bool = False,
+    custom_axes: Optional[Dict[str, float]] = None,
 ) -> Tuple[Dict[int, Path], Dict[str, object]]:
     """Resolve an input font path/dir/zip into a 100..900 weight->Path dictionary."""
     extract_dir = work_dir / f"extract_{role_name}"
@@ -465,23 +582,41 @@ def resolve_role_weights(
             vf_files, key=lambda p: (0 if p.suffix.lower() == ".ttf" else 1, len(p.name))
         )[0]
         inst_dir = work_dir / f"vf_{role_name}"
-        mapping = instantiate_vf_weights(vf_chosen, inst_dir)
-        meta = {
+        with TTFont(str(vf_chosen), lazy=True) as vf_probe:
+            _pins, applied, ignored = _resolve_vf_pin_axes(
+                vf_probe, custom_axes=custom_axes, font_label=vf_chosen.name
+            )
+        mapping = instantiate_vf_weights(vf_chosen, inst_dir, custom_axes=custom_axes)
+        meta: Dict[str, object] = {
             "mode": "variable-instantiated",
             "source_file": vf_chosen.name,
             "weights": {str(k): v.name for k, v in mapping.items()},
         }
+        if applied:
+            meta["custom_axes_applied"] = applied
+        if ignored:
+            meta["custom_axes_ignored"] = ignored
         return mapping, meta
 
     if not static_files:
         # Fallback if only italic VF existed
         vf_chosen = vf_files[0]
-        mapping = instantiate_vf_weights(vf_chosen, work_dir / f"vf_{role_name}")
+        with TTFont(str(vf_chosen), lazy=True) as vf_probe:
+            _pins, applied, ignored = _resolve_vf_pin_axes(
+                vf_probe, custom_axes=custom_axes, font_label=vf_chosen.name
+            )
+        mapping = instantiate_vf_weights(
+            vf_chosen, work_dir / f"vf_{role_name}", custom_axes=custom_axes
+        )
         meta = {
             "mode": "variable-instantiated",
             "source_file": vf_chosen.name,
             "weights": {str(k): v.name for k, v in mapping.items()},
         }
+        if applied:
+            meta["custom_axes_applied"] = applied
+        if ignored:
+            meta["custom_axes_ignored"] = ignored
         return mapping, meta
 
     mapping = pick_best_static_mapping(static_files)
@@ -691,16 +826,20 @@ def prepare_single_vf(
     dst_path: Path,
     keep_codepoints: Optional[Set[int]] = None,
     exclude_codepoints: Optional[Set[int]] = None,
+    custom_axes: Optional[Dict[str, float]] = None,
 ) -> Dict[str, object]:
-    """Pin non-wght axes, normalize wght to CSS 100..900 via avar, filter cmap, and save VF."""
+    """Pin non-wght axes (with optional custom values), normalize wght to CSS 100..900 via avar, filter cmap, and save VF."""
     with TTFont(str(src_path)) as vf:
-        pin_axes = {
-            axis.axisTag: float(axis.defaultValue)
-            for axis in vf["fvar"].axes
-            if axis.axisTag != "wght"
-        }
+        pin_axes, applied, ignored = _resolve_vf_pin_axes(
+            vf, custom_axes=custom_axes, font_label=src_path.name
+        )
         if pin_axes:
-            logger.info("Pinning non-wght axes in %s to defaults: %s", src_path.name, pin_axes)
+            logger.info(
+                "Pinning non-wght axes in %s: %s%s",
+                src_path.name,
+                pin_axes,
+                f" (custom: {applied})" if applied else "",
+            )
             font = instantiateVariableFont(vf, pin_axes, inplace=False)
         else:
             font = vf
@@ -727,6 +866,8 @@ def prepare_single_vf(
         "output": dst_path.name,
         "source": src_path.name,
         "pinned_axes": pin_axes,
+        "custom_axes_applied": applied,
+        "custom_axes_ignored": ignored,
         "wght_remap": remap_info,
         "wght_bounds": [min_w, max_w],
         "cmap_removed": cmap_removed,
@@ -738,6 +879,7 @@ def resolve_role_layer(
     role_name: str,
     input_path: Path,
     work_dir: Path,
+    custom_axes: Optional[Dict[str, float]] = None,
 ) -> Tuple[Dict[str, object], Dict[str, object]]:
     """Resolve an input source into either a VF layer spec or a static-mapped layer spec."""
     files = collect_font_files(input_path, work_dir / f"extract_{role_name}")
@@ -748,10 +890,12 @@ def resolve_role_layer(
         vf_chosen = sorted(
             vf_files, key=lambda p: (0 if p.suffix.lower() == ".ttf" else 1, len(p.name))
         )[0]
-        return (
-            {"kind": "vf", "path": vf_chosen},
-            {"mode": "variable-font", "source_file": vf_chosen.name},
-        )
+        layer_spec: Dict[str, object] = {"kind": "vf", "path": vf_chosen}
+        meta: Dict[str, object] = {"mode": "variable-font", "source_file": vf_chosen.name}
+        if custom_axes:
+            layer_spec["custom_axes"] = dict(custom_axes)
+            meta["custom_axes"] = dict(custom_axes)
+        return layer_spec, meta
 
     static_files = [p for p in files if p not in vf_files] or list(files)
     mapping = pick_best_static_mapping(static_files)
@@ -863,7 +1007,8 @@ def _role_layer_key(spec: Optional[Dict[str, object]]) -> Optional[Tuple[object,
     if spec is None:
         return None
     if spec.get("kind", "vf") == "vf":
-        return ("vf", Path(spec["path"]).resolve())
+        axes_key = tuple(sorted((str(k), round(float(v), 6)) for k, v in (spec.get("custom_axes") or {}).items()))
+        return ("vf", Path(spec["path"]).resolve(), axes_key)
     weights = spec["weights"]
     return ("static", tuple((w, Path(weights[w]).resolve()) for w in TARGET_WEIGHTS))
 
@@ -903,6 +1048,7 @@ def build_layered_fonts(
                 dst,
                 keep_codepoints=keep_cps,
                 exclude_codepoints=excl_cps,
+                custom_axes=spec.get("custom_axes"),
             )
             min_w, max_w = meta["wght_bounds"]
             layers.append(

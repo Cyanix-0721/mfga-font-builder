@@ -24,6 +24,8 @@ from font_ops import (
     build_cjk_fallback_font,
     build_layered_fonts,
     build_weight_fonts,
+    parse_role_vf_axes,
+    parse_vf_axes_spec,
     resolve_role_layer,
     resolve_role_weights,
     resolve_single_weight,
@@ -143,6 +145,67 @@ def resolve_module_name(
     return f"MFGA {' + '.join(parts)}" if parts else "MFGA Custom Font"
 
 
+def _format_axis_num(val: float) -> str:
+    if abs(val - round(val)) < 1e-6:
+        return str(int(round(val)))
+    return f"{val:.2f}".rstrip("0").rstrip(".")
+
+
+def resolve_effective_role_axes(
+    global_axes: Dict[str, float],
+    role_scoped_axes: Dict[str, Dict[str, float]],
+    explicit_role_axes: Dict[str, Dict[str, float]],
+    lat_follow: Optional[str],
+    dig_follow: Optional[str],
+) -> Dict[str, Dict[str, float]]:
+    """Compute effective custom VF axes per role respecting follow-* inheritance and overrides."""
+    cjk_axes = {
+        **global_axes,
+        **role_scoped_axes.get("cjk", {}),
+        **explicit_role_axes.get("cjk", {}),
+    }
+    lat_base = cjk_axes if lat_follow == "follow-cjk" else global_axes
+    latin_axes = {
+        **lat_base,
+        **role_scoped_axes.get("latin", {}),
+        **explicit_role_axes.get("latin", {}),
+    }
+    if dig_follow == "follow-latin":
+        dig_base = latin_axes
+    elif dig_follow == "follow-cjk":
+        dig_base = cjk_axes
+    else:
+        dig_base = global_axes
+    digits_axes = {
+        **dig_base,
+        **role_scoped_axes.get("digits", {}),
+        **explicit_role_axes.get("digits", {}),
+    }
+    return {"cjk": cjk_axes, "latin": latin_axes, "digits": digits_axes}
+
+
+def format_applied_axes_summary(
+    per_role_applied: Dict[str, Dict[str, float]],
+) -> Optional[str]:
+    """Summarize actually applied custom non-wght VF axes concisely for descriptions and previews."""
+    role_order = ("cjk", "latin", "digits")
+    tag_vals: Dict[str, List[Tuple[str, float]]] = {}
+    for role in role_order:
+        for tag, val in (per_role_applied.get(role) or {}).items():
+            tag_vals.setdefault(tag, []).append((role, float(val)))
+    if not tag_vals:
+        return None
+    parts: List[str] = []
+    for tag, entries in tag_vals.items():
+        unique_vals = {_format_axis_num(v) for _, v in entries}
+        if len(unique_vals) == 1:
+            parts.append(f"{tag}={next(iter(unique_vals))}")
+        else:
+            for role, val in entries:
+                parts.append(f"{role}:{tag}={_format_axis_num(val)}")
+    return ", ".join(parts)
+
+
 def build_module_description(
     *,
     build_mode: str,
@@ -152,6 +215,7 @@ def build_module_description(
     digits_label: Optional[str],
     mfga_version: Optional[str],
     custom_description: Optional[str] = None,
+    axes_summary: Optional[str] = None,
 ) -> str:
     """Build a concise single-line module.prop description summarizing the active font combo."""
     if custom_description is not None:
@@ -182,6 +246,8 @@ def build_module_description(
         lat_dig_part = "Latin/Digits: Upstream"
 
     segments = [f"[{mode_tag}] {cjk_part}", lat_dig_part]
+    if axes_summary:
+        segments.append(f"Axes: {axes_summary}")
     if mfga_version:
         segments.append(f"Base: MFGA {mfga_version}")
     return " | ".join(segments)
@@ -312,6 +378,26 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         help="Use layered fonts.xml mounting (true VF, hybrid VF+static, or deduplicated static layers including OTF+TTF mixes).",
     )
     parser.add_argument(
+        "--vf-axes",
+        default=None,
+        help="Custom non-wght VF axes (e.g. 'ROND=100,opsz=18' or 'latin:ROND=100;digits:ROND=0').",
+    )
+    parser.add_argument(
+        "--cjk-axes",
+        default=None,
+        help="Custom non-wght VF axes override for CJK role (e.g. 'opsz=18').",
+    )
+    parser.add_argument(
+        "--latin-axes",
+        default=None,
+        help="Custom non-wght VF axes override for Latin role (e.g. 'ROND=100,opsz=18').",
+    )
+    parser.add_argument(
+        "--digits-axes",
+        default=None,
+        help="Custom non-wght VF axes override for Digits role (e.g. 'ROND=0').",
+    )
+    parser.add_argument(
         "--keep-pua",
         action="store_true",
         help="Do not strip Private Use Area (PUA) codepoints from main fonts (default strips PUA).",
@@ -437,6 +523,21 @@ def main(argv: Optional[list[str]] = None) -> int:
     if not any((cjk_path, lat_path, dig_path)):
         raise ValueError("At least one of --cjk, --latin, or --digits must specify a font source.")
 
+    global_axes, role_scoped_axes = parse_role_vf_axes(args.vf_axes)
+    explicit_role_axes = {
+        "cjk": parse_vf_axes_spec(args.cjk_axes),
+        "latin": parse_vf_axes_spec(args.latin_axes),
+        "digits": parse_vf_axes_spec(args.digits_axes),
+    }
+    role_axes = resolve_effective_role_axes(
+        global_axes,
+        role_scoped_axes,
+        explicit_role_axes,
+        lat_follow,
+        dig_follow,
+    )
+    applied_axes_by_role: Dict[str, Dict[str, float]] = {}
+
     built_fonts_dir = work_dir / "built_fonts"
     cjk_fallback_report: Dict[str, object] = {}
     fallback_font_path: Optional[Path] = None
@@ -460,26 +561,41 @@ def main(argv: Optional[list[str]] = None) -> int:
         dig_layer_spec = None
 
         if cjk_path is not None:
-            cjk_layer_spec, role_reports["cjk"] = resolve_role_layer("cjk", cjk_path, work_dir)
+            cjk_layer_spec, role_reports["cjk"] = resolve_role_layer(
+                "cjk", cjk_path, work_dir, custom_axes=role_axes["cjk"] or None
+            )
         else:
             role_reports["cjk"] = {"mode": "keep-upstream"}
 
         if lat_follow == "follow-cjk":
-            lat_layer_spec = cjk_layer_spec
-            role_reports["latin"] = {"mode": "follow-cjk"}
+            if cjk_layer_spec is not None and cjk_layer_spec.get("kind") == "vf" and role_axes["latin"] != role_axes["cjk"]:
+                lat_layer_spec = {**cjk_layer_spec, "custom_axes": dict(role_axes["latin"])}
+            else:
+                lat_layer_spec = cjk_layer_spec
+            role_reports["latin"] = {"mode": "follow-cjk", **({"custom_axes": dict(role_axes["latin"])} if role_axes["latin"] != role_axes["cjk"] and role_axes["latin"] else {})}
         elif lat_path is not None:
-            lat_layer_spec, role_reports["latin"] = resolve_role_layer("latin", lat_path, work_dir)
+            lat_layer_spec, role_reports["latin"] = resolve_role_layer(
+                "latin", lat_path, work_dir, custom_axes=role_axes["latin"] or None
+            )
         else:
             role_reports["latin"] = {"mode": "keep-upstream"}
 
         if dig_follow == "follow-latin":
-            dig_layer_spec = lat_layer_spec
-            role_reports["digits"] = {"mode": "follow-latin"}
+            if lat_layer_spec is not None and lat_layer_spec.get("kind") == "vf" and role_axes["digits"] != role_axes["latin"]:
+                dig_layer_spec = {**lat_layer_spec, "custom_axes": dict(role_axes["digits"])}
+            else:
+                dig_layer_spec = lat_layer_spec
+            role_reports["digits"] = {"mode": "follow-latin", **({"custom_axes": dict(role_axes["digits"])} if role_axes["digits"] != role_axes["latin"] and role_axes["digits"] else {})}
         elif dig_follow == "follow-cjk":
-            dig_layer_spec = cjk_layer_spec
-            role_reports["digits"] = {"mode": "follow-cjk"}
+            if cjk_layer_spec is not None and cjk_layer_spec.get("kind") == "vf" and role_axes["digits"] != role_axes["cjk"]:
+                dig_layer_spec = {**cjk_layer_spec, "custom_axes": dict(role_axes["digits"])}
+            else:
+                dig_layer_spec = cjk_layer_spec
+            role_reports["digits"] = {"mode": "follow-cjk", **({"custom_axes": dict(role_axes["digits"])} if role_axes["digits"] != role_axes["cjk"] and role_axes["digits"] else {})}
         elif dig_path is not None:
-            dig_layer_spec, role_reports["digits"] = resolve_role_layer("digits", dig_path, work_dir)
+            dig_layer_spec, role_reports["digits"] = resolve_role_layer(
+                "digits", dig_path, work_dir, custom_axes=role_axes["digits"] or None
+            )
         else:
             role_reports["digits"] = {"mode": "keep-upstream"}
 
@@ -492,6 +608,10 @@ def main(argv: Optional[list[str]] = None) -> int:
             digits_include_punct=args.digits_include_punct,
         )
         build_mode = str(font_report["mode"])
+        for lrep in font_report.get("layers", []):
+            if lrep.get("custom_axes_applied"):
+                applied_axes_by_role[str(lrep["role"])] = dict(lrep["custom_axes_applied"])
+        axes_summary = format_applied_axes_summary(applied_axes_by_role)
 
         if args.cjk_fallback and args.cjk_fallback.strip().lower() not in {"", "keep", "none"}:
             fb_input, fb_vf = resolve_font_source_path(
@@ -565,6 +685,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             digits_label=digits_label,
             mfga_version=mfga_ver,
             custom_description=args.module_description,
+            axes_summary=axes_summary,
         )
         out_zip_name = build_output_zip_name(resolved_module_name)
         out_zip_path = output_dir / out_zip_name
@@ -588,33 +709,53 @@ def main(argv: Optional[list[str]] = None) -> int:
 
         if cjk_path is not None:
             cjk_weights, role_reports["cjk"] = resolve_role_weights(
-                "cjk", cjk_path, work_dir, prefer_vf=args.prefer_vf or cjk_vf_hint
+                "cjk",
+                cjk_path,
+                work_dir,
+                prefer_vf=args.prefer_vf or cjk_vf_hint,
+                custom_axes=role_axes["cjk"] or None,
             )
+            if role_reports["cjk"].get("custom_axes_applied"):
+                applied_axes_by_role["cjk"] = dict(role_reports["cjk"]["custom_axes_applied"])
         else:
             role_reports["cjk"] = {"mode": "keep-upstream"}
 
-        if lat_follow == "follow-cjk":
+        if lat_follow == "follow-cjk" and role_axes["latin"] == role_axes["cjk"]:
             latin_weights = cjk_weights
             role_reports["latin"] = {"mode": "follow-cjk"}
         elif lat_path is not None:
             latin_weights, role_reports["latin"] = resolve_role_weights(
-                "latin", lat_path, work_dir, prefer_vf=args.prefer_vf or lat_vf_hint
+                "latin",
+                lat_path,
+                work_dir,
+                prefer_vf=args.prefer_vf or lat_vf_hint,
+                custom_axes=role_axes["latin"] or None,
             )
+            if role_reports["latin"].get("custom_axes_applied"):
+                applied_axes_by_role["latin"] = dict(role_reports["latin"]["custom_axes_applied"])
         else:
             role_reports["latin"] = {"mode": "keep-upstream"}
 
-        if dig_follow == "follow-latin":
+        if dig_follow == "follow-latin" and role_axes["digits"] == role_axes["latin"]:
             digits_weights = latin_weights
             role_reports["digits"] = {"mode": "follow-latin"}
-        elif dig_follow == "follow-cjk":
+        elif dig_follow == "follow-cjk" and role_axes["digits"] == role_axes["cjk"]:
             digits_weights = cjk_weights
             role_reports["digits"] = {"mode": "follow-cjk"}
         elif dig_path is not None:
             digits_weights, role_reports["digits"] = resolve_role_weights(
-                "digits", dig_path, work_dir, prefer_vf=args.prefer_vf or dig_vf_hint
+                "digits",
+                dig_path,
+                work_dir,
+                prefer_vf=args.prefer_vf or dig_vf_hint,
+                custom_axes=role_axes["digits"] or None,
             )
+            if role_reports["digits"].get("custom_axes_applied"):
+                applied_axes_by_role["digits"] = dict(role_reports["digits"]["custom_axes_applied"])
         else:
             role_reports["digits"] = {"mode": "keep-upstream"}
+
+        axes_summary = format_applied_axes_summary(applied_axes_by_role)
 
         # 2. Build 100.ttf..900.ttf
         font_report = build_weight_fonts(
@@ -675,6 +816,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             digits_label=digits_label,
             mfga_version=mfga_ver,
             custom_description=args.module_description,
+            axes_summary=axes_summary,
         )
         out_zip_name = build_output_zip_name(resolved_module_name)
         out_zip_path = output_dir / out_zip_name
@@ -712,6 +854,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                     "latin": args.latin,
                     "digits": args.digits,
                     "cjk_fallback": args.cjk_fallback or "none",
+                    "vf_axes": axes_summary or "",
                 },
                 vf_layers=built_layers if use_layered else None,
                 static_weight_fonts=(
@@ -738,7 +881,12 @@ def main(argv: Optional[list[str]] = None) -> int:
             "cjk_fallback": args.cjk_fallback,
             "module_name": args.module_name,
             "output_vf": args.output_vf,
+            "vf_axes": args.vf_axes,
+            "cjk_axes": args.cjk_axes,
+            "latin_axes": args.latin_axes,
+            "digits_axes": args.digits_axes,
         },
+        "vf_axes_applied": applied_axes_by_role,
         "roles": role_reports,
         "preset_resolutions": preset_resolutions,
         "font_build": font_report,
