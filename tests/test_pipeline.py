@@ -27,6 +27,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "scripts"))
 
 import build as build_cli
+import check_presets
 import font_ops
 import mfga_pack
 
@@ -492,6 +493,260 @@ class TestDownloadAndWorkflow(unittest.TestCase):
             self.assertIs(item["prefer_vf"], True)
             self.assertEqual(item["roles"], ["latin", "digits"])
             self.assertIn("/releases/download/", item["url"])
+
+    def test_presets_no_latest_download_url_and_valid_regexes(self) -> None:
+        import re
+
+        presets = json.loads((REPO_ROOT / "presets" / "fonts.json").read_text(encoding="utf-8"))
+        for name, item in presets.items():
+            url = item["url"]
+            self.assertNotIn("/releases/latest/download/", url, f"{name} uses mutable latest/download URL")
+            has_repo = bool(item.get("github_repo"))
+            has_regex = bool(item.get("asset_regex"))
+            self.assertEqual(has_repo, has_regex, f"{name} must specify github_repo and asset_regex together")
+            if has_regex:
+                pat = re.compile(item["asset_regex"])
+                filename = url.rsplit("/", 1)[-1].split("?", 1)[0]
+                self.assertRegex(filename, pat, f"{name} regex does not match pinned asset {filename}")
+
+        self.assertIn("/releases/download/v3.016/", presets["roboto"]["url"])
+        self.assertIn("/releases/download/v4.1/", presets["inter"]["url"])
+
+        gsf_pat = re.compile(presets["google-sans-flex"]["asset_regex"])
+        self.assertIsNone(gsf_pat.search("GoogleSansFlex-v6.000.Android.zip"))
+        self.assertIsNone(gsf_pat.search("GoogleSansFlex-v6.000.figma.zip"))
+
+    def test_resolve_github_release_asset_exact_match_and_ambiguity(self) -> None:
+        def _mock_release(assets):
+            resp = MagicMock()
+            resp.raise_for_status.return_value = None
+            resp.json.return_value = {"tag_name": "v2.0", "assets": assets}
+            return resp
+
+        with patch.dict(os.environ, {"GITHUB_TOKEN": "ghs_test_token"}, clear=False):
+            os.environ.pop("GH_TOKEN", None)
+            with patch.object(
+                mfga_pack.requests,
+                "get",
+                return_value=_mock_release(
+                    [
+                        {
+                            "name": "Font-v2.0.Android.zip",
+                            "browser_download_url": "https://github.com/o/r/releases/download/v2.0/Font-v2.0.Android.zip",
+                        },
+                        {
+                            "name": "Font-v2.0.zip",
+                            "browser_download_url": "https://github.com/o/r/releases/download/v2.0/Font-v2.0.zip",
+                        },
+                    ]
+                ),
+            ) as mock_get:
+                cache: dict = {}
+                dl, tag, name = mfga_pack.resolve_github_release_asset(
+                    "o/r", r"^Font-v[0-9.]+\.zip$", cache=cache
+                )
+                self.assertEqual(tag, "v2.0")
+                self.assertEqual(name, "Font-v2.0.zip")
+                self.assertTrue(dl.endswith("/Font-v2.0.zip"))
+                self.assertEqual(mock_get.call_args.kwargs["headers"].get("Authorization"), "Bearer ghs_test_token")
+                # Cached second call should not hit network
+                mfga_pack.resolve_github_release_asset("o/r", r"^Font-v[0-9.]+\.zip$", cache=cache)
+                self.assertEqual(mock_get.call_count, 1)
+
+        with patch.object(mfga_pack.requests, "get", return_value=_mock_release([])):
+            with self.assertRaises(ValueError):
+                mfga_pack.resolve_github_release_asset("o/r", r"^Font-v[0-9.]+\.zip$")
+
+        with patch.object(
+            mfga_pack.requests,
+            "get",
+            return_value=_mock_release(
+                [
+                    {"name": "Font-a.zip", "browser_download_url": "https://example.com/a.zip"},
+                    {"name": "Font-b.zip", "browser_download_url": "https://example.com/b.zip"},
+                ]
+            ),
+        ):
+            with self.assertRaises(ValueError):
+                mfga_pack.resolve_github_release_asset("o/r", r"^Font-.*\.zip$")
+
+    def test_resolve_preset_download_url_api_success_and_fallback(self) -> None:
+        dynamic_preset = {
+            "url": "https://github.com/o/r/releases/download/v1.0/Font-v1.0.zip",
+            "github_repo": "o/r",
+            "asset_regex": r"^Font-v[0-9.]+\.zip$",
+        }
+        with patch.object(
+            mfga_pack,
+            "resolve_github_release_asset",
+            return_value=("https://github.com/o/r/releases/download/v2.0/Font-v2.0.zip", "v2.0", "Font-v2.0.zip"),
+        ):
+            url, meta = mfga_pack.resolve_preset_download_url("demo", dynamic_preset)
+            self.assertEqual(meta["strategy"], "github-latest")
+            self.assertEqual(meta["tag"], "v2.0")
+            self.assertTrue(url.endswith("/Font-v2.0.zip"))
+
+        with patch.object(
+            mfga_pack,
+            "resolve_github_release_asset",
+            side_effect=requests.exceptions.HTTPError("403 rate limit"),
+        ):
+            url, meta = mfga_pack.resolve_preset_download_url("demo", dynamic_preset)
+            self.assertEqual(meta["strategy"], "pinned-fallback")
+            self.assertEqual(url, dynamic_preset["url"])
+            self.assertIn("403", str(meta["error"]))
+
+        direct_preset = {"url": "https://example.com/MiSans.zip"}
+        with patch.object(mfga_pack, "resolve_github_release_asset") as mock_api:
+            url, meta = mfga_pack.resolve_preset_download_url("misans", direct_preset)
+            self.assertEqual(meta["strategy"], "direct")
+            self.assertEqual(url, direct_preset["url"])
+            mock_api.assert_not_called()
+
+    def test_resolve_font_source_path_falls_back_when_latest_download_fails(self) -> None:
+        presets = {
+            "demo": {
+                "url": "https://github.com/o/r/releases/download/v1.0/Font-v1.0.zip",
+                "github_repo": "o/r",
+                "asset_regex": r"^Font-v[0-9.]+\.zip$",
+                "prefer_vf": True,
+            }
+        }
+        with tempfile.TemporaryDirectory() as td:
+            work_dir = Path(td)
+            log: dict = {}
+
+            def _fake_download(url: str, dest: Path) -> Path:
+                if "v2.0" in url:
+                    raise requests.exceptions.HTTPError("404 Not Found")
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_bytes(b"PK\x03\x04")
+                return dest
+
+            with patch.object(
+                build_cli,
+                "resolve_preset_download_url",
+                return_value=(
+                    "https://github.com/o/r/releases/download/v2.0/Font-v2.0.zip",
+                    {
+                        "strategy": "github-latest",
+                        "repo": "o/r",
+                        "tag": "v2.0",
+                        "asset": "Font-v2.0.zip",
+                        "url": "https://github.com/o/r/releases/download/v2.0/Font-v2.0.zip",
+                        "fallback_url": presets["demo"]["url"],
+                    },
+                ),
+            ), patch.object(build_cli, "download_file", side_effect=_fake_download):
+                path, vf_hint = build_cli.resolve_font_source_path(
+                    "latin",
+                    "demo",
+                    presets,
+                    work_dir,
+                    resolution_log=log,
+                )
+
+            self.assertTrue(vf_hint)
+            self.assertIsNotNone(path)
+            self.assertEqual(path.read_bytes(), b"PK\x03\x04")
+            self.assertEqual(log["latin"]["strategy"], "pinned-fallback-after-download-error")
+            self.assertEqual(log["latin"]["url"], presets["demo"]["url"])
+
+    def test_check_presets_probe_magic_and_range_fallback(self) -> None:
+        def _mk_resp(status_code: int, body: bytes = b""):
+            r = MagicMock()
+            r.__enter__.return_value = r
+            r.__exit__.return_value = False
+            r.status_code = status_code
+            r.iter_content.return_value = [body] if body else []
+            return r
+
+        with patch.dict(os.environ, {"GITHUB_TOKEN": "ghs_test_token"}, clear=False):
+            os.environ.pop("GH_TOKEN", None)
+            with patch.object(
+                check_presets.requests, "get", return_value=_mk_resp(206, b"PK\x03\x04")
+            ) as mock_get:
+                res = check_presets.probe_url("https://github.com/o/r/releases/download/v1/a.zip")
+                self.assertTrue(res["ok"])
+                self.assertEqual(res["kind"], "zip")
+                self.assertNotIn("Authorization", mock_get.call_args.kwargs["headers"])
+
+            with patch.object(
+                check_presets.requests, "get", return_value=_mk_resp(206, b"\x00\x01\x00\x00")
+            ):
+                res = check_presets.probe_url("https://raw.githubusercontent.com/o/r/main/a.ttf")
+                self.assertTrue(res["ok"])
+                self.assertEqual(res["kind"], "font")
+
+            with patch.object(
+                check_presets.requests, "get", return_value=_mk_resp(200, b"<!DO")
+            ):
+                res = check_presets.probe_url("https://example.com/a.zip")
+                self.assertFalse(res["ok"])
+                self.assertEqual(res["kind"], "invalid-zip")
+
+            head_ok = MagicMock(status_code=200)
+            with patch.object(
+                check_presets.requests, "get", return_value=_mk_resp(405)
+            ), patch.object(check_presets.requests, "head", return_value=head_ok) as mock_head:
+                res = check_presets.probe_url("https://example.com/a.zip")
+                self.assertTrue(res["ok"])
+                self.assertEqual(res["method"], "HEAD")
+                self.assertNotIn("Authorization", mock_head.call_args.kwargs["headers"])
+
+        with tempfile.TemporaryDirectory() as td:
+            pfile = Path(td) / "presets.json"
+            pfile.write_text(
+                json.dumps(
+                    {
+                        "upd": {
+                            "url": "https://github.com/o/r/releases/download/v1/f-v1.zip",
+                            "github_repo": "o/r",
+                            "asset_regex": r"^f-v[0-9]+\.zip$",
+                        },
+                        "direct": {
+                            "url": "https://example.com/d.ttf",
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with patch.object(
+                check_presets,
+                "probe_url",
+                return_value={"ok": True, "status": 206, "kind": "zip", "error": None},
+            ), patch.object(
+                check_presets,
+                "resolve_github_release_asset",
+                return_value=("https://github.com/o/r/releases/download/v2/f-v2.zip", "v2", "f-v2.zip"),
+            ):
+                rows, all_ok = check_presets.check_all_presets(pfile, check_mfga=False)
+                self.assertTrue(all_ok)
+                self.assertIn("update available: v2", rows[0]["note"])
+
+            with patch.object(
+                check_presets,
+                "probe_url",
+                return_value={"ok": False, "status": 404, "kind": "http-error", "error": "HTTP 404"},
+            ), patch.object(
+                check_presets,
+                "resolve_github_release_asset",
+                side_effect=ValueError("no match"),
+            ):
+                rows, all_ok = check_presets.check_all_presets(pfile, check_mfga=False)
+                self.assertFalse(all_ok)
+                self.assertEqual(rows[0]["latest"], "resolve-error")
+
+    def test_check_presets_workflow_valid_and_node24(self) -> None:
+        wf_text = (REPO_ROOT / ".github" / "workflows" / "check-presets.yml").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("schedule:", wf_text)
+        self.assertIn("workflow_dispatch:", wf_text)
+        self.assertIn("contents: read", wf_text)
+        self.assertIn("uses: actions/checkout@v7", wf_text)
+        self.assertIn("uses: actions/setup-python@v7", wf_text)
+        self.assertIn("scripts/check_presets.py", wf_text)
 
 
 class TestTrueVariableFontMode(unittest.TestCase):

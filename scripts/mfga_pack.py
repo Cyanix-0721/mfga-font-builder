@@ -115,8 +115,7 @@ def download_file(
     raise RuntimeError(f"Download failed unexpectedly for {url}")
 
 
-def resolve_mfga_download_url(mode: str) -> Tuple[str, str]:
-    """Resolve latest-selfuse or latest MFGA release download URL and version string."""
+def _github_api_headers() -> Dict[str, str]:
     headers = {
         "User-Agent": "mfga-font-builder/1.0",
         "Accept": "application/vnd.github+json",
@@ -124,6 +123,105 @@ def resolve_mfga_download_url(mode: str) -> Tuple[str, str]:
     gh_token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
     if gh_token:
         headers["Authorization"] = f"Bearer {gh_token}"
+    return headers
+
+
+def resolve_github_release_asset(
+    repo: str,
+    asset_regex: str,
+    timeout: int = 30,
+    cache: Optional[Dict[str, dict]] = None,
+) -> Tuple[str, str, str]:
+    """Resolve the unique matching asset from a GitHub repo's latest stable release."""
+    api_url = f"https://api.github.com/repos/{repo}/releases/latest"
+    if cache is not None and repo in cache:
+        release = cache[repo]
+    else:
+        resp = requests.get(api_url, headers=_github_api_headers(), timeout=timeout)
+        resp.raise_for_status()
+        release = resp.json()
+        if cache is not None:
+            cache[repo] = release
+
+    tag = str(release.get("tag_name") or "unknown")
+    pattern = re.compile(asset_regex)
+    matches: List[Tuple[str, str]] = []
+    for asset in release.get("assets", []):
+        name = str(asset.get("name") or "")
+        dl = str(asset.get("browser_download_url") or "")
+        if dl and pattern.search(name):
+            matches.append((dl, name))
+
+    if not matches:
+        raise ValueError(
+            f"No release asset matched {asset_regex!r} in {repo}@{tag}"
+        )
+    if len(matches) > 1:
+        names = ", ".join(name for _, name in matches)
+        raise ValueError(
+            f"Multiple release assets matched {asset_regex!r} in {repo}@{tag}: {names}"
+        )
+
+    dl_url, asset_name = matches[0]
+    return dl_url, tag, asset_name
+
+
+def resolve_preset_download_url(
+    preset_name: str,
+    preset: dict,
+    timeout: int = 30,
+    cache: Optional[Dict[str, dict]] = None,
+) -> Tuple[str, Dict[str, object]]:
+    """Resolve a preset URL via GitHub Releases latest API with pinned URL fallback."""
+    fallback_url = str(preset["url"])
+    repo = preset.get("github_repo")
+    asset_regex = preset.get("asset_regex")
+    if repo and asset_regex:
+        try:
+            dl_url, tag, asset_name = resolve_github_release_asset(
+                str(repo),
+                str(asset_regex),
+                timeout=timeout,
+                cache=cache,
+            )
+            logger.info(
+                "Resolved preset '%s' to latest release %s@%s (%s)",
+                preset_name,
+                repo,
+                tag,
+                asset_name,
+            )
+            return dl_url, {
+                "strategy": "github-latest",
+                "repo": str(repo),
+                "tag": tag,
+                "asset": asset_name,
+                "url": dl_url,
+                "fallback_url": fallback_url,
+            }
+        except Exception as exc:
+            logger.warning(
+                "Failed to resolve latest release for preset '%s' (%s); falling back to pinned URL %s",
+                preset_name,
+                exc,
+                fallback_url,
+            )
+            return fallback_url, {
+                "strategy": "pinned-fallback",
+                "repo": str(repo),
+                "url": fallback_url,
+                "error": str(exc),
+            }
+
+    return fallback_url, {
+        "strategy": "direct",
+        "url": fallback_url,
+    }
+
+
+def resolve_mfga_download_url(mode: str) -> Tuple[str, str]:
+    """Resolve latest-selfuse or latest MFGA release download URL and version string."""
+    headers = _github_api_headers()
 
     want_selfuse = mode == "latest-selfuse"
 

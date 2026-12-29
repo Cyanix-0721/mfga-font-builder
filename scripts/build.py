@@ -30,6 +30,7 @@ from mfga_pack import (
     fetch_or_locate_mfga_zip,
     inject_fonts_and_pack,
     inject_vf_fonts_and_pack,
+    resolve_preset_download_url,
     slugify_name,
 )
 
@@ -51,11 +52,20 @@ def build_output_zip_name(module_name: str) -> str:
     return f"{slugify_name(module_name)}.zip"
 
 
+def _preset_download_dest(work_dir: Path, role: str, preset_name: str, url: str) -> Path:
+    url_path = url.split("?", 1)[0]
+    ext = ".zip" if url_path.lower().endswith(".zip") else Path(url_path).suffix or ".zip"
+    return work_dir / "downloads" / f"{role}_{preset_name}{ext}"
+
+
 def resolve_font_source_path(
     role: str,
     spec: str,
     presets: Dict[str, dict],
     work_dir: Path,
+    *,
+    resolution_log: Optional[Dict[str, object]] = None,
+    release_cache: Optional[Dict[str, dict]] = None,
 ) -> Tuple[Optional[Path], bool]:
     """Resolve a role spec into (local Path or None, preset prefer_vf hint)."""
     spec_clean = spec.strip()
@@ -72,11 +82,36 @@ def resolve_font_source_path(
 
     if lower in presets:
         preset = presets[lower]
-        url = preset["url"]
-        ext = ".zip" if url.lower().endswith(".zip") else Path(url.split("?")[0]).suffix or ".zip"
-        dest = work_dir / "downloads" / f"{role}_{lower}{ext}"
+        fallback_url = str(preset["url"])
+        resolved_url, meta = resolve_preset_download_url(
+            lower,
+            preset,
+            cache=release_cache,
+        )
+        dest = _preset_download_dest(work_dir, role, lower, resolved_url)
         if not dest.exists():
-            download_file(url, dest)
+            try:
+                download_file(resolved_url, dest)
+            except Exception as exc:
+                if resolved_url == fallback_url:
+                    raise
+                logger.warning(
+                    "Download failed for latest preset '%s' (%s); falling back to pinned URL %s",
+                    lower,
+                    exc,
+                    fallback_url,
+                )
+                dest = _preset_download_dest(work_dir, role, lower, fallback_url)
+                if not dest.exists():
+                    download_file(fallback_url, dest)
+                meta = {
+                    **meta,
+                    "strategy": "pinned-fallback-after-download-error",
+                    "url": fallback_url,
+                    "download_error": str(exc),
+                }
+        if resolution_log is not None:
+            resolution_log[role] = {"preset": lower, **meta}
         return dest, bool(preset.get("prefer_vf", False))
 
     if spec_clean.startswith(("http://", "https://")):
@@ -187,15 +222,31 @@ def main(argv: Optional[list[str]] = None) -> int:
     output_dir.mkdir(parents=True, exist_ok=True)
 
     # 1. Resolve CJK / Latin / Digits source paths
+    release_cache: Dict[str, dict] = {}
+    preset_resolutions: Dict[str, object] = {}
     role_reports: Dict[str, object] = {}
-    cjk_path, cjk_vf_hint = resolve_font_source_path("cjk", args.cjk, presets, work_dir)
+    cjk_path, cjk_vf_hint = resolve_font_source_path(
+        "cjk",
+        args.cjk,
+        presets,
+        work_dir,
+        resolution_log=preset_resolutions,
+        release_cache=release_cache,
+    )
 
     latin_spec = args.latin.strip().lower()
     if latin_spec == "follow-cjk":
         lat_path, lat_vf_hint = cjk_path, cjk_vf_hint
         lat_follow = "follow-cjk"
     else:
-        lat_path, lat_vf_hint = resolve_font_source_path("latin", args.latin, presets, work_dir)
+        lat_path, lat_vf_hint = resolve_font_source_path(
+            "latin",
+            args.latin,
+            presets,
+            work_dir,
+            resolution_log=preset_resolutions,
+            release_cache=release_cache,
+        )
         lat_follow = None
 
     digits_spec = args.digits.strip().lower()
@@ -206,7 +257,14 @@ def main(argv: Optional[list[str]] = None) -> int:
         dig_path, dig_vf_hint = cjk_path, cjk_vf_hint
         dig_follow = "follow-cjk"
     else:
-        dig_path, dig_vf_hint = resolve_font_source_path("digits", args.digits, presets, work_dir)
+        dig_path, dig_vf_hint = resolve_font_source_path(
+            "digits",
+            args.digits,
+            presets,
+            work_dir,
+            resolution_log=preset_resolutions,
+            release_cache=release_cache,
+        )
         dig_follow = None
 
     if not any((cjk_path, lat_path, dig_path)):
@@ -284,7 +342,12 @@ def main(argv: Optional[list[str]] = None) -> int:
 
         if args.cjk_fallback and args.cjk_fallback.strip().lower() not in {"", "keep", "none"}:
             fb_input, fb_vf = resolve_font_source_path(
-                "cjk-fallback", args.cjk_fallback, presets, work_dir
+                "cjk-fallback",
+                args.cjk_fallback,
+                presets,
+                work_dir,
+                resolution_log=preset_resolutions,
+                release_cache=release_cache,
             )
             if fb_input is None:
                 raise ValueError(f"Invalid --cjk-fallback source: {args.cjk_fallback}")
@@ -376,7 +439,12 @@ def main(argv: Optional[list[str]] = None) -> int:
         # 2b. Optional CJK fallback: only fills codepoints missing from the main weights.
         if args.cjk_fallback and args.cjk_fallback.strip().lower() not in {"", "keep", "none"}:
             fb_input, fb_vf = resolve_font_source_path(
-                "cjk-fallback", args.cjk_fallback, presets, work_dir
+                "cjk-fallback",
+                args.cjk_fallback,
+                presets,
+                work_dir,
+                resolution_log=preset_resolutions,
+                release_cache=release_cache,
             )
             if fb_input is None:
                 raise ValueError(f"Invalid --cjk-fallback source: {args.cjk_fallback}")
@@ -422,6 +490,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             "output_vf": args.output_vf,
         },
         "roles": role_reports,
+        "preset_resolutions": preset_resolutions,
         "font_build": font_report,
         "cjk_fallback": cjk_fallback_report,
         "package": pack_report,

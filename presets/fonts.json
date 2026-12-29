@@ -30,6 +30,8 @@
   "lxgw-wenkai": {
     "description": "霞鹜文楷（LXGW WenKai v1.530，SIL OFL 1.1，Light/Regular/Medium 三静态字重）",
     "url": "https://github.com/lxgw/LxgwWenKai/releases/download/v1.530/lxgw-wenkai-v1.530.zip",
+    "github_repo": "lxgw/LxgwWenKai",
+    "asset_regex": "^lxgw-wenkai-v[0-9.]+\\.zip$",
     "homepage": "https://github.com/lxgw/LxgwWenKai",
     "roles": ["cjk", "cjk-fallback", "latin", "digits"],
     "prefer_vf": false
@@ -37,6 +39,8 @@
   "lxgw-wenkai-gb": {
     "description": "霞鹜文楷 GB（大陆通用规范汉字表字形 v1.530，SIL OFL 1.1，三静态字重）",
     "url": "https://github.com/lxgw/LxgwWenkaiGB/releases/download/v1.530/lxgw-wenkai-gb-v1.530.zip",
+    "github_repo": "lxgw/LxgwWenkaiGB",
+    "asset_regex": "^lxgw-wenkai-gb-v[0-9.]+\\.zip$",
     "homepage": "https://github.com/lxgw/LxgwWenkaiGB",
     "roles": ["cjk", "cjk-fallback", "latin", "digits"],
     "prefer_vf": false
@@ -51,20 +55,26 @@
   "google-sans-flex": {
     "description": "Google Sans Flex（六轴可变字体，SIL OFL 1.1 可变 TTF）",
     "url": "https://github.com/googlefonts/googlesans-flex/releases/download/v6.000/GoogleSansFlex-v6.000.zip",
+    "github_repo": "googlefonts/googlesans-flex",
+    "asset_regex": "^GoogleSansFlex-v[0-9.]+\\.zip$",
     "homepage": "https://fonts.google.com/specimen/Google+Sans+Flex",
     "roles": ["latin", "digits"],
     "prefer_vf": true
   },
   "roboto": {
     "description": "Google Roboto 可变字体（Android 原生默认拉丁与数字）",
-    "url": "https://github.com/googlefonts/roboto-3-classic/releases/latest/download/Roboto_v3.016.zip",
+    "url": "https://github.com/googlefonts/roboto-3-classic/releases/download/v3.016/Roboto_v3.016.zip",
+    "github_repo": "googlefonts/roboto-3-classic",
+    "asset_regex": "^Roboto_v[0-9.]+\\.zip$",
     "homepage": "https://fonts.google.com/specimen/Roboto",
     "roles": ["latin", "digits"],
     "prefer_vf": true
   },
   "inter": {
     "description": "Inter（现代无衬线英文字体与清晰数字）",
-    "url": "https://github.com/rsms/inter/releases/latest/download/Inter-4.1.zip",
+    "url": "https://github.com/rsms/inter/releases/download/v4.1/Inter-4.1.zip",
+    "github_repo": "rsms/inter",
+    "asset_regex": "^Inter-[0-9.]+\\.zip$",
     "homepage": "https://rsms.me/inter/",
     "roles": ["latin", "digits"],
     "prefer_vf": true
@@ -72,6 +82,8 @@
   "jetbrains-mono": {
     "description": "JetBrains Mono（高辨识度等宽数字与拉丁字体）",
     "url": "https://github.com/JetBrains/JetBrainsMono/releases/download/v2.304/JetBrainsMono-2.304.zip",
+    "github_repo": "JetBrains/JetBrainsMono",
+    "asset_regex": "^JetBrainsMono-[0-9.]+\\.zip$",
     "homepage": "https://www.jetbrains.com/lp/mono/",
     "roles": ["latin", "digits"],
     "prefer_vf": false
@@ -79,6 +91,8 @@
   "sn-pro": {
     "description": "SN Pro（类 SF Pro Rounded 圆润无衬线拉丁与数字，SIL OFL 1.1 可变 TTF）",
     "url": "https://github.com/supernotes/sn-pro/releases/download/1.5.0/SN-Pro.zip",
+    "github_repo": "supernotes/sn-pro",
+    "asset_regex": "^SN-Pro\\.zip$",
     "homepage": "https://github.com/supernotes/sn-pro",
     "roles": ["latin", "digits"],
     "prefer_vf": true
@@ -86,6 +100,8 @@
   "geist": {
     "description": "Vercel Geist Sans（现代极简几何无衬线拉丁与数字，SIL OFL 1.1 可变 TTF）",
     "url": "https://github.com/vercel/geist-font/releases/download/v1.10.0/geist-font-v1.10.0.zip",
+    "github_repo": "vercel/geist-font",
+    "asset_regex": "^geist-font-v[0-9.]+\\.zip$",
     "homepage": "https://github.com/vercel/geist-font",
     "roles": ["latin", "digits"],
     "prefer_vf": true
@@ -93,6 +109,8 @@
   "maple-mono": {
     "description": "Maple Mono（圆角等宽拉丁与数字，SIL OFL 1.1 可变 TTF）",
     "url": "https://github.com/subframe7536/maple-font/releases/download/v7.9/MapleMono-Variable.zip",
+    "github_repo": "subframe7536/maple-font",
+    "asset_regex": "^MapleMono-Variable\\.zip$",
     "homepage": "https://github.com/subframe7536/maple-font",
     "roles": ["latin", "digits"],
     "prefer_vf": true
