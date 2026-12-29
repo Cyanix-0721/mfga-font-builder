@@ -734,15 +734,149 @@ def prepare_single_vf(
     }
 
 
-def build_vf_fonts(
+def resolve_role_layer(
+    role_name: str,
+    input_path: Path,
+    work_dir: Path,
+) -> Tuple[Dict[str, object], Dict[str, object]]:
+    """Resolve an input source into either a VF layer spec or a static-mapped layer spec."""
+    files = collect_font_files(input_path, work_dir / f"extract_{role_name}")
+    vf_files = [
+        p for p in files if not ITALIC_PATTERN.search(p.stem) and is_variable_font(p)
+    ]
+    if vf_files:
+        vf_chosen = sorted(
+            vf_files, key=lambda p: (0 if p.suffix.lower() == ".ttf" else 1, len(p.name))
+        )[0]
+        return (
+            {"kind": "vf", "path": vf_chosen},
+            {"mode": "variable-font", "source_file": vf_chosen.name},
+        )
+
+    static_files = [p for p in files if p not in vf_files] or list(files)
+    mapping = pick_best_static_mapping(static_files)
+    unique_count = len({p.resolve() for p in mapping.values()})
+    return (
+        {"kind": "static", "weights": mapping},
+        {
+            "mode": "static-layered",
+            "unique_files": unique_count,
+            "weights": {str(w): p.name for w, p in mapping.items()},
+        },
+    )
+
+
+def prepare_static_layer(
+    prefix: str,
+    weight_sources: Dict[int, Path],
     out_dir: Path,
-    cjk_vf: Optional[Path],
-    latin_vf: Optional[Path],
-    digits_vf: Optional[Path],
+    keep_codepoints: Optional[Set[int]] = None,
+    exclude_codepoints: Optional[Set[int]] = None,
+) -> Tuple[Dict[str, object], Dict[str, object]]:
+    """Emit deduplicated static font files (preserving TTF/OTF flavor) with filtered cmap."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    groups: Dict[Path, List[int]] = {}
+    for w in TARGET_WEIGHTS:
+        src = Path(weight_sources[w]).resolve()
+        groups.setdefault(src, []).append(w)
+
+    used_reps: Set[int] = set()
+    files_meta: List[Dict[str, object]] = []
+    file_reports: List[Dict[str, object]] = []
+    weight_map: Dict[int, str] = {}
+    weight_paths: Dict[int, Path] = {}
+
+    for src_path, group_weights in groups.items():
+        detected = detect_font_weight(src_path)
+        if detected in group_weights and detected not in used_reps:
+            rep_w = int(detected)
+        elif 400 in group_weights and 400 not in used_reps:
+            rep_w = 400
+        else:
+            mid = group_weights[len(group_weights) // 2]
+            rep_w = mid if mid not in used_reps else next(w for w in group_weights if w not in used_reps)
+        used_reps.add(rep_w)
+
+        with TTFont(str(src_path), lazy=True) as probe:
+            ext = ".otf" if ("CFF " in probe or "CFF2" in probe) else ".ttf"
+        fname = f"{prefix}-{rep_w}{ext}"
+        dst_path = out_dir / fname
+
+        if keep_codepoints is not None:
+            subset_font_to_codepoints(
+                src_path,
+                dst_path,
+                keep_codepoints=keep_codepoints,
+                exclude_codepoints=exclude_codepoints,
+                weight_class=None,
+            )
+            with TTFont(str(dst_path), lazy=True) as out_f:
+                cmap_remaining = len(out_f.getBestCmap() or {})
+            cmap_removed = None
+        else:
+            with TTFont(str(src_path)) as font:
+                cmap_removed = 0
+                if exclude_codepoints:
+                    cmap_removed = filter_font_cmap(font, exclude_codepoints=exclude_codepoints)
+                if "DSIG" in font:
+                    del font["DSIG"]
+                cmap_remaining = len(font.getBestCmap() or {})
+                font.save(str(dst_path))
+
+        files_meta.append(
+            {
+                "filename": fname,
+                "path": dst_path,
+                "weights": list(group_weights),
+                "source": src_path.name,
+            }
+        )
+        file_reports.append(
+            {
+                "output": fname,
+                "source": src_path.name,
+                "weights": list(group_weights),
+                "ext": ext,
+                "cmap_removed": cmap_removed,
+                "cmap_remaining": cmap_remaining,
+            }
+        )
+        for w in group_weights:
+            weight_map[w] = fname
+            weight_paths[w] = dst_path
+
+    layer_dict: Dict[str, object] = {
+        "kind": "static",
+        "files": files_meta,
+        "weight_map": weight_map,
+        "weight_paths": weight_paths,
+    }
+    report_dict: Dict[str, object] = {
+        "kind": "static",
+        "unique_files": len(files_meta),
+        "files": file_reports,
+    }
+    return layer_dict, report_dict
+
+
+def _role_layer_key(spec: Optional[Dict[str, object]]) -> Optional[Tuple[object, ...]]:
+    if spec is None:
+        return None
+    if spec.get("kind", "vf") == "vf":
+        return ("vf", Path(spec["path"]).resolve())
+    weights = spec["weights"]
+    return ("static", tuple((w, Path(weights[w]).resolve()) for w in TARGET_WEIGHTS))
+
+
+def build_layered_fonts(
+    out_dir: Path,
+    cjk_layer: Optional[Dict[str, object]],
+    latin_layer: Optional[Dict[str, object]],
+    digits_layer: Optional[Dict[str, object]],
     strip_pua: bool = True,
     digits_include_punct: bool = False,
 ) -> Tuple[List[Dict[str, object]], Dict[str, object]]:
-    """Build true Variable Font layers (priority order: Digits -> Latin -> CJK)."""
+    """Build mutually exclusive font layers (Digits -> Latin -> CJK) mixing VF and static sources."""
     out_dir.mkdir(parents=True, exist_ok=True)
 
     digits_set = set(DIGITS_BASE_CODEPOINTS)
@@ -754,68 +888,109 @@ def build_vf_fonts(
     layers: List[Dict[str, object]] = []
     layer_reports: List[Dict[str, object]] = []
 
-    distinct_sources = {p.resolve() for p in (cjk_vf, latin_vf, digits_vf) if p is not None}
-    if len(distinct_sources) == 1:
-        src = next(p for p in (cjk_vf, latin_vf, digits_vf) if p is not None)
-        if cjk_vf is not None:
-            role, fname = "cjk", "CustomMain-VF.ttf"
-            keep_cps, excl_cps = None, (pua_set or None)
-        elif latin_vf is not None:
-            role, fname = "latin", "CustomLatin-VF.ttf"
-            keep_cps, excl_cps = (latin_set | digits_set), (pua_set or None)
+    def _emit_layer(
+        role: str,
+        prefix: str,
+        spec: Dict[str, object],
+        keep_cps: Optional[Set[int]],
+        excl_cps: Optional[Set[int]],
+    ) -> None:
+        if spec.get("kind", "vf") == "vf":
+            fname = f"{prefix}-VF.ttf"
+            dst = out_dir / fname
+            meta = prepare_single_vf(
+                Path(spec["path"]),
+                dst,
+                keep_codepoints=keep_cps,
+                exclude_codepoints=excl_cps,
+            )
+            min_w, max_w = meta["wght_bounds"]
+            layers.append(
+                {
+                    "kind": "vf",
+                    "role": role,
+                    "filename": fname,
+                    "path": dst,
+                    "min_wght": min_w,
+                    "max_wght": max_w,
+                }
+            )
+            layer_reports.append({"role": role, "kind": "vf", **meta})
         else:
-            role, fname = "digits", "CustomDigits-VF.ttf"
-            keep_cps, excl_cps = digits_set, (pua_set or None)
-        dst = out_dir / fname
-        meta = prepare_single_vf(src, dst, keep_codepoints=keep_cps, exclude_codepoints=excl_cps)
-        min_w, max_w = meta["wght_bounds"]
-        layers.append({"role": role, "filename": fname, "path": dst, "min_wght": min_w, "max_wght": max_w})
-        layer_reports.append({"role": role, **meta})
+            layer_dict, rep = prepare_static_layer(
+                prefix,
+                spec["weights"],
+                out_dir,
+                keep_codepoints=keep_cps,
+                exclude_codepoints=excl_cps,
+            )
+            layer_dict["role"] = role
+            layers.append(layer_dict)
+            layer_reports.append({"role": role, **rep})
+
+    cjk_key = _role_layer_key(cjk_layer)
+    lat_key = _role_layer_key(latin_layer)
+    dig_key = _role_layer_key(digits_layer)
+    distinct_keys = {k for k in (cjk_key, lat_key, dig_key) if k is not None}
+
+    if len(distinct_keys) == 1:
+        if cjk_layer is not None:
+            _emit_layer("cjk", "CustomMain", cjk_layer, None, pua_set or None)
+        elif latin_layer is not None:
+            _emit_layer("latin", "CustomLatin", latin_layer, latin_set | digits_set, pua_set or None)
+        elif digits_layer is not None:
+            _emit_layer("digits", "CustomDigits", digits_layer, digits_set, pua_set or None)
     else:
-        if digits_vf is not None and (latin_vf is None or digits_vf.resolve() != latin_vf.resolve()) and (cjk_vf is None or digits_vf.resolve() != cjk_vf.resolve()):
-            fname = "CustomDigits-VF.ttf"
-            dst = out_dir / fname
-            meta = prepare_single_vf(
-                digits_vf, dst, keep_codepoints=digits_set, exclude_codepoints=(pua_set or None)
-            )
-            min_w, max_w = meta["wght_bounds"]
-            layers.append({"role": "digits", "filename": fname, "path": dst, "min_wght": min_w, "max_wght": max_w})
-            layer_reports.append({"role": "digits", **meta})
+        if digits_layer is not None and dig_key != lat_key and dig_key != cjk_key:
+            _emit_layer("digits", "CustomDigits", digits_layer, digits_set, pua_set or None)
 
-        if latin_vf is not None and (cjk_vf is None or latin_vf.resolve() != cjk_vf.resolve()):
+        if latin_layer is not None and lat_key != cjk_key:
             lat_keep = set(latin_set)
-            if digits_vf is None or digits_vf.resolve() == latin_vf.resolve():
+            if digits_layer is None or dig_key == lat_key:
                 lat_keep |= digits_set
-            fname = "CustomLatin-VF.ttf"
-            dst = out_dir / fname
-            meta = prepare_single_vf(
-                latin_vf, dst, keep_codepoints=lat_keep, exclude_codepoints=(pua_set or None)
-            )
-            min_w, max_w = meta["wght_bounds"]
-            layers.append({"role": "latin", "filename": fname, "path": dst, "min_wght": min_w, "max_wght": max_w})
-            layer_reports.append({"role": "latin", **meta})
+            _emit_layer("latin", "CustomLatin", latin_layer, lat_keep, pua_set or None)
 
-        if cjk_vf is not None:
+        if cjk_layer is not None:
             cjk_excl = set(pua_set)
-            if latin_vf is not None and latin_vf.resolve() != cjk_vf.resolve():
+            if latin_layer is not None and lat_key != cjk_key:
                 cjk_excl |= latin_set
-            if digits_vf is not None and digits_vf.resolve() != cjk_vf.resolve():
+            if digits_layer is not None and dig_key != cjk_key:
                 cjk_excl |= digits_set
-            fname = "CustomCJK-VF.ttf"
-            dst = out_dir / fname
-            meta = prepare_single_vf(
-                cjk_vf, dst, keep_codepoints=None, exclude_codepoints=(cjk_excl or None)
-            )
-            min_w, max_w = meta["wght_bounds"]
-            layers.append({"role": "cjk", "filename": fname, "path": dst, "min_wght": min_w, "max_wght": max_w})
-            layer_reports.append({"role": "cjk", **meta})
+            _emit_layer("cjk", "CustomCJK", cjk_layer, None, cjk_excl or None)
+
+    kinds = {str(layer.get("kind", "vf")) for layer in layers}
+    if kinds == {"vf"}:
+        mode = "variable-font"
+    elif kinds == {"static"}:
+        mode = "static-layered"
+    else:
+        mode = "hybrid-layered"
 
     return layers, {
-        "mode": "variable-font",
+        "mode": mode,
         "strip_pua": strip_pua,
         "digits_include_punct": digits_include_punct,
         "layers": layer_reports,
     }
+
+
+def build_vf_fonts(
+    out_dir: Path,
+    cjk_vf: Optional[Path],
+    latin_vf: Optional[Path],
+    digits_vf: Optional[Path],
+    strip_pua: bool = True,
+    digits_include_punct: bool = False,
+) -> Tuple[List[Dict[str, object]], Dict[str, object]]:
+    """Build true Variable Font layers (priority order: Digits -> Latin -> CJK)."""
+    return build_layered_fonts(
+        out_dir=out_dir,
+        cjk_layer={"kind": "vf", "path": cjk_vf} if cjk_vf is not None else None,
+        latin_layer={"kind": "vf", "path": latin_vf} if latin_vf is not None else None,
+        digits_layer={"kind": "vf", "path": digits_vf} if digits_vf is not None else None,
+        strip_pua=strip_pua,
+        digits_include_punct=digits_include_punct,
+    )
 
 
 def build_cjk_fallback_font(

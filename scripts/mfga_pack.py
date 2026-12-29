@@ -518,14 +518,36 @@ def _render_vf_family_xml(
     return "\n".join(lines)
 
 
-def patch_fonts_xml_for_vf(
+def _render_layer_family_xml(
+    open_tag: str,
+    layer: Dict[str, object],
+    indent: str = "    ",
+) -> str:
+    if layer.get("kind", "vf") == "vf":
+        return _render_vf_family_xml(
+            open_tag,
+            str(layer["filename"]),
+            float(layer["min_wght"]),
+            float(layer["max_wght"]),
+            indent=indent,
+        )
+    weight_map = layer["weight_map"]
+    lines = [f"{indent}{open_tag}"]
+    for w in TARGET_WEIGHTS:
+        fn = xml_escape(str(weight_map[w]))
+        lines.append(f'{indent}    <font weight="{w}" style="normal">{fn}</font>')
+    lines.append(f"{indent}</family>")
+    return "\n".join(lines)
+
+
+def patch_fonts_xml_for_layers(
     module_root: Path,
-    vf_layers: List[Dict[str, object]],
+    layers: List[Dict[str, object]],
     replace_cjk: bool = True,
 ) -> Dict[str, object]:
-    """Rewrite static 100..900.ttf <family> blocks in fonts.xml to mount true Variable Fonts."""
-    if not vf_layers:
-        raise ValueError("vf_layers must not be empty.")
+    """Rewrite static 100..900.ttf <family> blocks in fonts.xml to mount VF and/or static layers."""
+    if not layers:
+        raise ValueError("layers must not be empty.")
     xml_path = _find_fonts_xml(module_root)
     text = xml_path.read_text(encoding="utf-8")
     rel = str(xml_path.relative_to(module_root))
@@ -534,7 +556,7 @@ def patch_fonts_xml_for_vf(
     font_re = re.compile(r"<font\b[^>]*>([^<]*)</font>")
     static_name_re = re.compile(r"^[1-9]00\.ttf$")
 
-    cjk_layer = next((layer for layer in vf_layers if layer.get("role") == "cjk"), vf_layers[-1])
+    cjk_layer = next((layer for layer in layers if layer.get("role") == "cjk"), layers[-1])
     rewritten = 0
     prepended = False
 
@@ -552,35 +574,17 @@ def patch_fonts_xml_for_vf(
             rewritten += 1
             if not is_tagged:
                 return "\n".join(
-                    _render_vf_family_xml(
-                        "<family>",
-                        str(layer["filename"]),
-                        float(layer["min_wght"]),
-                        float(layer["max_wght"]),
-                        indent=indent,
-                    )
-                    for layer in vf_layers
+                    _render_layer_family_xml("<family>", layer, indent=indent)
+                    for layer in layers
                 )
-            return _render_vf_family_xml(
-                open_tag,
-                str(cjk_layer["filename"]),
-                float(cjk_layer["min_wght"]),
-                float(cjk_layer["max_wght"]),
-                indent=indent,
-            )
+            return _render_layer_family_xml(open_tag, cjk_layer, indent=indent)
 
         if not is_tagged and not prepended:
             prepended = True
             rewritten += 1
             prefix = "\n".join(
-                _render_vf_family_xml(
-                    "<family>",
-                    str(layer["filename"]),
-                    float(layer["min_wght"]),
-                    float(layer["max_wght"]),
-                    indent=indent,
-                )
-                for layer in vf_layers
+                _render_layer_family_xml("<family>", layer, indent=indent)
+                for layer in layers
             )
             return prefix + "\n" + match.group(0)
         return match.group(0)
@@ -591,17 +595,32 @@ def patch_fonts_xml_for_vf(
 
     xml_path.write_text(new_text, encoding="utf-8")
     ET.parse(str(xml_path))
+    layer_names: List[str] = []
+    for layer in layers:
+        if layer.get("kind", "vf") == "vf":
+            layer_names.append(str(layer["filename"]))
+        else:
+            layer_names.extend(str(f["filename"]) for f in layer.get("files", []))
     return {
         "fonts_xml": rel,
         "blocks_rewritten": rewritten,
         "replace_cjk": replace_cjk,
-        "layers": [str(layer["filename"]) for layer in vf_layers],
+        "layers": layer_names,
     }
 
 
-def inject_vf_fonts_and_pack(
-    mfga_zip: Path,
+def patch_fonts_xml_for_vf(
+    module_root: Path,
     vf_layers: List[Dict[str, object]],
+    replace_cjk: bool = True,
+) -> Dict[str, object]:
+    """Rewrite static 100..900.ttf <family> blocks in fonts.xml to mount true Variable Fonts."""
+    return patch_fonts_xml_for_layers(module_root, vf_layers, replace_cjk=replace_cjk)
+
+
+def inject_layered_fonts_and_pack(
+    mfga_zip: Path,
+    layers: List[Dict[str, object]],
     output_zip: Path,
     work_dir: Path,
     module_name: Optional[str] = None,
@@ -611,7 +630,7 @@ def inject_vf_fonts_and_pack(
     replace_cjk: bool = True,
     module_description: Optional[str] = None,
 ) -> Dict[str, object]:
-    """Extract MFGA base zip, install true VF fonts, rewrite fonts.xml, remove static weights, and pack."""
+    """Extract MFGA base zip, install VF/static layers, rewrite fonts.xml, remove static weights, and pack."""
     extract_dir = work_dir / "mfga_unpacked"
     if extract_dir.exists():
         shutil.rmtree(extract_dir)
@@ -628,17 +647,33 @@ def inject_vf_fonts_and_pack(
 
     target_font_dir = find_primary_font_dir(module_root)
     installed: List[str] = []
-    for layer in vf_layers:
-        src = Path(layer["path"])
-        fname = str(layer["filename"])
-        if not src.is_file():
-            raise FileNotFoundError(f"Missing generated VF font: {src}")
-        with TTFont(str(src), lazy=True) as f:
-            if "cmap" not in f or "head" not in f or "fvar" not in f:
-                raise ValueError(f"Invalid variable font tables in {src}")
-        dst = target_font_dir / fname
-        shutil.copy2(src, dst)
-        installed.append(str(dst.relative_to(module_root)))
+    installed_vf: List[str] = []
+    for layer in layers:
+        if layer.get("kind", "vf") == "vf":
+            src = Path(layer["path"])
+            fname = str(layer["filename"])
+            if not src.is_file():
+                raise FileNotFoundError(f"Missing generated VF font: {src}")
+            with TTFont(str(src), lazy=True) as f:
+                if "cmap" not in f or "head" not in f or "fvar" not in f:
+                    raise ValueError(f"Invalid variable font tables in {src}")
+            dst = target_font_dir / fname
+            shutil.copy2(src, dst)
+            rel_str = str(dst.relative_to(module_root))
+            installed.append(rel_str)
+            installed_vf.append(rel_str)
+        else:
+            for item in layer.get("files", []):
+                src = Path(item["path"])
+                fname = str(item["filename"])
+                if not src.is_file():
+                    raise FileNotFoundError(f"Missing generated static layer font: {src}")
+                with TTFont(str(src), lazy=True) as f:
+                    if "cmap" not in f or "head" not in f:
+                        raise ValueError(f"Invalid font tables in {src}")
+                dst = target_font_dir / fname
+                shutil.copy2(src, dst)
+                installed.append(str(dst.relative_to(module_root)))
 
     removed_static: List[str] = []
     if replace_cjk:
@@ -648,7 +683,7 @@ def inject_vf_fonts_and_pack(
                 removed_static.append(str(static_p.relative_to(module_root)))
                 static_p.unlink()
 
-    xml_vf_report = patch_fonts_xml_for_vf(module_root, vf_layers, replace_cjk=replace_cjk)
+    xml_layer_report = patch_fonts_xml_for_layers(module_root, layers, replace_cjk=replace_cjk)
 
     fallback_result: Optional[Dict[str, object]] = None
     if fallback_font is not None:
@@ -686,13 +721,41 @@ def inject_vf_fonts_and_pack(
     return {
         "output_zip": str(output_zip),
         "target_font_dir": str(target_font_dir.relative_to(module_root)),
-        "installed_vf_files": installed,
+        "installed_files": installed,
+        "installed_vf_files": installed_vf,
         "removed_static_files": removed_static,
-        "fonts_xml_vf_patch": xml_vf_report,
+        "fonts_xml_vf_patch": xml_layer_report,
         "fallback": fallback_result,
         "xml_validated": xml_checked,
         "module_prop": prop_meta,
     }
+
+
+def inject_vf_fonts_and_pack(
+    mfga_zip: Path,
+    vf_layers: List[Dict[str, object]],
+    output_zip: Path,
+    work_dir: Path,
+    module_name: Optional[str] = None,
+    keep_update_json: bool = False,
+    fallback_font: Optional[Path] = None,
+    fallback_filename: str = "CustomCJK-Fallback.ttf",
+    replace_cjk: bool = True,
+    module_description: Optional[str] = None,
+) -> Dict[str, object]:
+    """Backward-compatible wrapper for injecting true Variable Font layers."""
+    return inject_layered_fonts_and_pack(
+        mfga_zip=mfga_zip,
+        layers=vf_layers,
+        output_zip=output_zip,
+        work_dir=work_dir,
+        module_name=module_name,
+        keep_update_json=keep_update_json,
+        fallback_font=fallback_font,
+        fallback_filename=fallback_filename,
+        replace_cjk=replace_cjk,
+        module_description=module_description,
+    )
 
 
 def slugify_name(name: str) -> str:

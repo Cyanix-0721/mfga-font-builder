@@ -110,7 +110,7 @@ on:
         default: "auto"
         type: string
       prefer_vf:
-        description: "优先使用可变字体（所选字体均为 VF 时直接输出真可变字体模块并改写 fonts.xml，体积更小且支持无极调字重）"
+        description: "优先分层挂载/可变字体（支持全 VF、VF+静态混搭及 OTF+TTF 混搭，体积更小；取消勾选则输出传统 100..900.ttf 静态合并包）"
         required: false
         default: true
         type: boolean

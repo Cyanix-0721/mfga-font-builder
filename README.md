@@ -157,7 +157,7 @@ uv run --with-requirements requirements.txt python scripts/build.py \
 | `--digits` | `follow-latin` | `follow-latin`、预设名、`local`、本地路径或直链 URL |
 | `--digits-include-punct` | `false` | 独立数字字体是否同时接管 `. , : % + -` 等数字常用符号 |
 | `--prefer-vf` | `false`（CI 默认 `true`） | 当目录内同时存在静态字重和可变字体时，优先使用可变字体（静态模式下按命名实例映射坐标） |
-| `--output-vf` | `false`（CI 随 `prefer_vf` 默认开启） | 所有启用字体源均提供 `wght` 可变字体时，直接输出真 VF 模块并改写 `fonts.xml`（体积更小且支持 Android 12+ 连续调字重；WebUI 符号上色仅作用于静态 `100.ttf`–`900.ttf`） |
+| `--output-vf` | `false`（CI 随 `prefer_vf` 默认开启） | 开启通用分层挂载并改写 `fonts.xml`：支持全 VF、VF+静态混搭（如霞鹜文楷 + SN Pro）及 OTF+TTF 混搭，静态层按实际字重去重输出；取消勾选则输出传统静态 `100.ttf`–`900.ttf`（供 WebUI 符号上色使用） |
 | `--keep-pua` | `false` | 保留主字体原有私用区（PUA）码位（默认自动清理） |
 | `--module-name` | `auto` | 写入 `module.prop` 的模块显示名称（`auto` 或留空时按实际组合自动命名） |
 | `--module-description` | 自动摘要 | 可选覆盖 `module.prop` 的 `description`（默认写入 `[VF/Static] CJK / Latin / Digits / Base` 单行摘要） |

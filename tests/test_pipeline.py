@@ -1010,6 +1010,250 @@ class TestFontPreview(unittest.TestCase):
         self.assertIn("![Font Preview]", wf_text)
 
 
+def _write_test_otf(path: Path, codepoints: list[int], weight: int = 400) -> None:
+    """Write a minimal valid CFF OpenType (.otf) font containing the given codepoints."""
+    from fontTools.pens.t2CharStringPen import T2CharStringPen
+
+    glyph_names = [".notdef"] + [f"uni{cp:04X}" for cp in codepoints]
+    builder = FontBuilder(1000, isTTF=False)
+    builder.setupGlyphOrder(glyph_names)
+    builder.setupCharacterMap({cp: f"uni{cp:04X}" for cp in codepoints})
+    charstrings = {}
+    for name in glyph_names:
+        pen = T2CharStringPen(600, None)
+        if name != ".notdef":
+            pen.moveTo((0, 0))
+            pen.lineTo((0, 500))
+            pen.lineTo((500, 500))
+            pen.lineTo((500, 0))
+            pen.closePath()
+        charstrings[name] = pen.getCharString()
+    builder.setupCFF(f"TestOTF-{weight}", {}, charstrings, {})
+    builder.setupHorizontalMetrics({name: (600, 0) for name in glyph_names})
+    builder.setupHorizontalHeader(ascent=800, descent=-200)
+    builder.setupNameTable({"familyName": "TestOTF", "styleName": f"W{weight}"})
+    builder.setupOS2(usWeightClass=weight)
+    builder.setupPost()
+    builder.font.save(str(path))
+
+
+class TestHybridLayeredMode(unittest.TestCase):
+    def _make_base_mfga_zip(self, zip_path: Path, work_root: Path) -> Path:
+        src = work_root / "mfga_src"
+        (src / "system" / "fonts").mkdir(parents=True)
+        for w in (200, 400, 700):
+            (src / "system" / "fonts" / f"{w}.ttf").write_bytes(b"static")
+        (src / "module.prop").write_text(
+            "id=MFGA\nname=Old\ndescription=Old\nversion=17.1\nupdateJson=https://example.com/u.json\n",
+            encoding="utf-8",
+        )
+        (src / "fonts.xml").write_text(
+            '<?xml version="1.0" encoding="utf-8"?>\n'
+            '<familyset version="23">\n'
+            "    <family>\n"
+            + "".join(f'        <font weight="{w}" style="normal">{w}.ttf</font>\n' for w in font_ops.TARGET_WEIGHTS)
+            + "    </family>\n"
+            '    <family lang="zh-Hans">\n'
+            + "".join(f'        <font weight="{w}" style="normal">{w}.ttf</font>\n' for w in font_ops.TARGET_WEIGHTS)
+            + "    </family>\n"
+            "</familyset>\n",
+            encoding="utf-8",
+        )
+        with zipfile.ZipFile(zip_path, "w") as zf:
+            for fp in src.rglob("*"):
+                if fp.is_file():
+                    zf.write(fp, fp.relative_to(src).as_posix())
+        return zip_path
+
+    def test_hybrid_static_3weight_cjk_with_vf_latin_deduplicates_and_packs(self) -> None:
+        from PIL import Image
+
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            cjk_dir = d / "cjk"
+            cjk_dir.mkdir()
+            _write_test_font(cjk_dir / "WenKai-Light.ttf", [0x4E00, 0x6C38, 0x41, 0x30], 300)
+            _write_test_font(cjk_dir / "WenKai-Regular.ttf", [0x4E00, 0x6C38, 0x41, 0x30], 400)
+            _write_test_font(cjk_dir / "WenKai-Medium.ttf", [0x4E00, 0x6C38, 0x41, 0x30], 500)
+
+            lat_vf = d / "SNPro-VF.ttf"
+            _write_test_vf(lat_vf, [0x41, 0x61, 0x30], wght_range=(200.0, 400.0, 900.0))
+
+            fb_src = d / "Fallback.ttf"
+            _write_test_font(fb_src, [0x4E00, 0x41, 0x20000], 400)
+
+            cjk_spec, _ = font_ops.resolve_role_layer("cjk", cjk_dir, d / "work")
+            lat_spec, _ = font_ops.resolve_role_layer("latin", lat_vf, d / "work")
+            self.assertEqual(cjk_spec["kind"], "static")
+            self.assertEqual(lat_spec["kind"], "vf")
+
+            layers, report = font_ops.build_layered_fonts(
+                d / "built",
+                cjk_layer=cjk_spec,
+                latin_layer=lat_spec,
+                digits_layer=lat_spec,
+            )
+            self.assertEqual(report["mode"], "hybrid-layered")
+            self.assertEqual(len(layers), 2)
+            self.assertEqual(layers[0]["kind"], "vf")
+            self.assertEqual(layers[1]["kind"], "static")
+            self.assertEqual(len(layers[1]["files"]), 3)
+            self.assertEqual(
+                sorted(f["filename"] for f in layers[1]["files"]),
+                ["CustomCJK-300.ttf", "CustomCJK-400.ttf", "CustomCJK-500.ttf"],
+            )
+
+            fb_out = d / "built" / "CustomCJK-Fallback.ttf"
+            fb_rep = font_ops.build_cjk_fallback_font(
+                fb_src,
+                main_weight_fonts=dict(layers[1]["weight_paths"]),
+                out_path=fb_out,
+                extra_covered_fonts=[Path(layers[0]["path"])],
+            )
+            self.assertTrue(fb_rep["generated"])
+            self.assertEqual(fb_rep["missing_codepoints"], 1)
+
+            mfga_zip = self._make_base_mfga_zip(d / "mfga.zip", d)
+            out_zip = d / "out.zip"
+            pack = mfga_pack.inject_layered_fonts_and_pack(
+                mfga_zip=mfga_zip,
+                layers=layers,
+                output_zip=out_zip,
+                work_dir=d / "pack_work",
+                module_name="MFGA Hybrid Test",
+                fallback_font=fb_out,
+                replace_cjk=True,
+                module_description="[Hybrid VF+Static] test",
+            )
+            self.assertEqual(len(pack["installed_files"]), 4)
+            self.assertEqual(len(pack["installed_vf_files"]), 1)
+            with zipfile.ZipFile(out_zip) as zf:
+                names = set(zf.namelist())
+                self.assertIn("system/fonts/CustomLatin-VF.ttf", names)
+                for w in (300, 400, 500):
+                    self.assertIn(f"system/fonts/CustomCJK-{w}.ttf", names)
+                for w in (200, 400, 700):
+                    self.assertNotIn(f"system/fonts/{w}.ttf", names)
+                self.assertIn("system/fonts/CustomCJK-Fallback.ttf", names)
+                xml_text = zf.read("fonts.xml").decode("utf-8")
+
+            root = ET.fromstring(xml_text)
+            fams = root.findall("family")
+            # Untitled Latin VF -> Untitled CJK static -> zh-Hans CJK static -> Fallback
+            self.assertEqual(fams[0].find("font").text.strip().splitlines()[0].strip(), "CustomLatin-VF.ttf")
+            self.assertIsNotNone(fams[0].find("font/axis[@tag='wght']"))
+            self.assertEqual(fams[1].find("font").text.strip(), "CustomCJK-300.ttf")
+            self.assertIsNone(fams[1].find("font/axis"))
+            zh_fam = [f for f in fams if f.get("lang") == "zh-Hans"][0]
+            self.assertEqual(zh_fam.find("font").text.strip(), "CustomCJK-300.ttf")
+            self.assertEqual(fams[-1].find("font").text.strip(), "CustomCJK-Fallback.ttf")
+
+            preview_png = d / "preview.png"
+            prev_rep = font_preview.generate_preview_image(
+                preview_png,
+                mode="hybrid-layered",
+                module_name="MFGA Hybrid Test",
+                inputs_summary={"cjk": "wenkai", "latin": "sn-pro", "digits": "follow-latin"},
+                vf_layers=layers,
+                fallback_font=fb_out,
+            )
+            self.assertTrue(prev_rep["generated"])
+            with Image.open(preview_png) as im:
+                self.assertEqual(im.width, 1440)
+                self.assertGreater(len(im.getcolors(maxcolors=256) or [1, 2]), 1)
+
+    def test_hybrid_otf_cff_cjk_with_ttf_vf_latin_succeeds(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            cjk_dir = d / "cjk_otf"
+            cjk_dir.mkdir()
+            _write_test_otf(cjk_dir / "SourceHan-Regular.otf", [0x4E00, 0x41], 400)
+            _write_test_otf(cjk_dir / "SourceHan-Bold.otf", [0x4E00, 0x41], 700)
+
+            lat_vf = d / "Geist-VF.ttf"
+            _write_test_vf(lat_vf, [0x41, 0x30], wght_range=(100.0, 400.0, 900.0))
+
+            cjk_spec, _ = font_ops.resolve_role_layer("cjk", cjk_dir, d / "work")
+            lat_spec, _ = font_ops.resolve_role_layer("latin", lat_vf, d / "work")
+            layers, report = font_ops.build_layered_fonts(
+                d / "built",
+                cjk_layer=cjk_spec,
+                latin_layer=lat_spec,
+                digits_layer=lat_spec,
+            )
+            self.assertEqual(report["mode"], "hybrid-layered")
+            cjk_files = sorted(f["filename"] for f in layers[1]["files"])
+            self.assertEqual(cjk_files, ["CustomCJK-400.otf", "CustomCJK-700.otf"])
+            with TTFont(str(layers[1]["files"][0]["path"]), lazy=True) as cf:
+                self.assertIn("CFF ", cf)
+                self.assertNotIn(0x41, cf.getBestCmap())
+                self.assertIn(0x4E00, cf.getBestCmap())
+
+    def test_static_layered_all_static_deduplicates_files(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            cjk_dir = d / "wenkai"
+            cjk_dir.mkdir()
+            _write_test_font(cjk_dir / "WenKai-Light.ttf", [0x4E00, 0x41, 0x30], 300)
+            _write_test_font(cjk_dir / "WenKai-Regular.ttf", [0x4E00, 0x41, 0x30], 400)
+            _write_test_font(cjk_dir / "WenKai-Medium.ttf", [0x4E00, 0x41, 0x30], 500)
+
+            spec, _ = font_ops.resolve_role_layer("cjk", cjk_dir, d / "work")
+            layers, report = font_ops.build_layered_fonts(
+                d / "built",
+                cjk_layer=spec,
+                latin_layer=spec,
+                digits_layer=spec,
+            )
+            self.assertEqual(report["mode"], "static-layered")
+            self.assertEqual(len(layers), 1)
+            self.assertEqual(
+                sorted(f["filename"] for f in layers[0]["files"]),
+                ["CustomMain-300.ttf", "CustomMain-400.ttf", "CustomMain-500.ttf"],
+            )
+            mfga_zip = self._make_base_mfga_zip(d / "mfga.zip", d)
+            out_zip = d / "out.zip"
+            mfga_pack.inject_layered_fonts_and_pack(
+                mfga_zip=mfga_zip,
+                layers=layers,
+                output_zip=out_zip,
+                work_dir=d / "pack_work",
+                module_name="MFGA WenKai",
+                replace_cjk=True,
+            )
+            with zipfile.ZipFile(out_zip) as zf:
+                xml_text = zf.read("fonts.xml").decode("utf-8")
+            root = ET.fromstring(xml_text)
+            fonts = root.findall("family")[0].findall("font")
+            self.assertEqual([f.get("weight") for f in fonts], [str(w) for w in font_ops.TARGET_WEIGHTS])
+            self.assertEqual(
+                set(f.text.strip() for f in fonts),
+                {"CustomMain-300.ttf", "CustomMain-400.ttf", "CustomMain-500.ttf"},
+            )
+
+    def test_build_module_description_hybrid_and_static_layered(self) -> None:
+        self.assertTrue(
+            build_cli.build_module_description(
+                build_mode="hybrid-layered",
+                cjk_label="LXGW WenKai",
+                cjk_fallback_label=None,
+                latin_label="SN Pro",
+                digits_label="SN Pro",
+                mfga_version="1717180006",
+            ).startswith("[Hybrid VF+Static] ")
+        )
+        self.assertTrue(
+            build_cli.build_module_description(
+                build_mode="static-layered",
+                cjk_label="LXGW WenKai",
+                cjk_fallback_label=None,
+                latin_label="LXGW WenKai",
+                digits_label="LXGW WenKai",
+                mfga_version="1717180006",
+            ).startswith("[Static-Layered] ")
+        )
+
+
 class TestTrueVariableFontMode(unittest.TestCase):
     _MISANS_INSTANCES = [
         ("Thin", 150.0),

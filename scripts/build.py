@@ -22,9 +22,9 @@ if str(SCRIPT_DIR) not in sys.path:
 from font_ops import (
     TARGET_WEIGHTS,
     build_cjk_fallback_font,
-    build_vf_fonts,
+    build_layered_fonts,
     build_weight_fonts,
-    find_variable_font,
+    resolve_role_layer,
     resolve_role_weights,
     resolve_single_weight,
 )
@@ -33,7 +33,7 @@ from mfga_pack import (
     download_file,
     fetch_or_locate_mfga_zip,
     inject_fonts_and_pack,
-    inject_vf_fonts_and_pack,
+    inject_layered_fonts_and_pack,
     resolve_preset_download_url,
     slugify_name,
 )
@@ -159,7 +159,12 @@ def build_module_description(
         if cleaned:
             return cleaned
 
-    mode_tag = "VF" if build_mode == "variable-font" else "Static"
+    mode_tags = {
+        "variable-font": "VF",
+        "hybrid-layered": "Hybrid VF+Static",
+        "static-layered": "Static-Layered",
+    }
+    mode_tag = mode_tags.get(build_mode, "Static")
     cjk_part = f"CJK: {cjk_label or 'Upstream'}"
     if cjk_fallback_label:
         cjk_part += f" (+{cjk_fallback_label})"
@@ -304,7 +309,7 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     parser.add_argument(
         "--output-vf",
         action="store_true",
-        help="Output true Variable Font(s) and rewrite fonts.xml when all active sources provide wght VFs.",
+        help="Use layered fonts.xml mounting (true VF, hybrid VF+static, or deduplicated static layers including OTF+TTF mixes).",
     )
     parser.add_argument(
         "--keep-pua",
@@ -446,71 +451,47 @@ def main(argv: Optional[list[str]] = None) -> int:
     else:
         digits_label = format_source_label(args.digits, presets, dig_path)
 
-    # 2. Try true Variable Font output mode if requested
-    use_output_vf = False
-    vf_layers = []
-    cjk_vf_file = None
-    lat_vf_file = None
-    dig_vf_file = None
-    if args.output_vf:
-        cjk_vf_file = find_variable_font("cjk", cjk_path, work_dir) if cjk_path is not None else None
-        if lat_follow == "follow-cjk":
-            lat_vf_file = cjk_vf_file
-        elif lat_path is not None:
-            lat_vf_file = find_variable_font("latin", lat_path, work_dir)
-        if dig_follow == "follow-latin":
-            dig_vf_file = lat_vf_file
-        elif dig_follow == "follow-cjk":
-            dig_vf_file = cjk_vf_file
-        elif dig_path is not None:
-            dig_vf_file = find_variable_font("digits", dig_path, work_dir)
+    # 2. Generic layered mode (true VF, hybrid VF+static, or deduplicated static layers)
+    use_layered = bool(args.output_vf)
+    built_layers: List[Dict[str, object]] = []
+    if use_layered:
+        cjk_layer_spec = None
+        lat_layer_spec = None
+        dig_layer_spec = None
 
-        active_ok = (
-            (cjk_path is None or cjk_vf_file is not None)
-            and (lat_path is None or lat_vf_file is not None)
-            and (dig_path is None or dig_vf_file is not None)
-        )
-        if active_ok:
-            use_output_vf = True
+        if cjk_path is not None:
+            cjk_layer_spec, role_reports["cjk"] = resolve_role_layer("cjk", cjk_path, work_dir)
         else:
-            logger.warning(
-                "--output-vf requested, but not all active sources provide a wght Variable Font; "
-                "falling back to static 100..900.ttf output."
-            )
+            role_reports["cjk"] = {"mode": "keep-upstream"}
 
-    if use_output_vf:
-        build_mode = "variable-font"
-        role_reports["cjk"] = (
-            {"mode": "variable-font", "source_file": cjk_vf_file.name}
-            if cjk_vf_file is not None
-            else {"mode": "keep-upstream"}
-        )
-        role_reports["latin"] = (
-            {"mode": lat_follow}
-            if lat_follow
-            else (
-                {"mode": "variable-font", "source_file": lat_vf_file.name}
-                if lat_vf_file is not None
-                else {"mode": "keep-upstream"}
-            )
-        )
-        role_reports["digits"] = (
-            {"mode": dig_follow}
-            if dig_follow
-            else (
-                {"mode": "variable-font", "source_file": dig_vf_file.name}
-                if dig_vf_file is not None
-                else {"mode": "keep-upstream"}
-            )
-        )
-        vf_layers, font_report = build_vf_fonts(
+        if lat_follow == "follow-cjk":
+            lat_layer_spec = cjk_layer_spec
+            role_reports["latin"] = {"mode": "follow-cjk"}
+        elif lat_path is not None:
+            lat_layer_spec, role_reports["latin"] = resolve_role_layer("latin", lat_path, work_dir)
+        else:
+            role_reports["latin"] = {"mode": "keep-upstream"}
+
+        if dig_follow == "follow-latin":
+            dig_layer_spec = lat_layer_spec
+            role_reports["digits"] = {"mode": "follow-latin"}
+        elif dig_follow == "follow-cjk":
+            dig_layer_spec = cjk_layer_spec
+            role_reports["digits"] = {"mode": "follow-cjk"}
+        elif dig_path is not None:
+            dig_layer_spec, role_reports["digits"] = resolve_role_layer("digits", dig_path, work_dir)
+        else:
+            role_reports["digits"] = {"mode": "keep-upstream"}
+
+        built_layers, font_report = build_layered_fonts(
             out_dir=built_fonts_dir,
-            cjk_vf=cjk_vf_file,
-            latin_vf=lat_vf_file,
-            digits_vf=dig_vf_file,
+            cjk_layer=cjk_layer_spec,
+            latin_layer=lat_layer_spec,
+            digits_layer=dig_layer_spec,
             strip_pua=not args.keep_pua,
             digits_include_punct=args.digits_include_punct,
         )
+        build_mode = str(font_report["mode"])
 
         if args.cjk_fallback and args.cjk_fallback.strip().lower() not in {"", "keep", "none"}:
             fb_input, fb_vf = resolve_font_source_path(
@@ -527,18 +508,34 @@ def main(argv: Optional[list[str]] = None) -> int:
                 "cjk-fallback", fb_input, work_dir, target_weight=400, prefer_vf=fb_vf
             )
             fallback_font_path = built_fonts_dir / "CustomCJK-Fallback.ttf"
-            primary_vf_layer = next(
-                (layer for layer in vf_layers if layer.get("role") == "cjk"),
-                vf_layers[0],
+            primary_layer = next(
+                (layer for layer in built_layers if layer.get("role") == "cjk"),
+                built_layers[0],
             )
-            extra_paths = [
-                Path(layer["path"])
-                for layer in vf_layers
-                if Path(layer["path"]) != Path(primary_vf_layer["path"])
-            ]
+            if primary_layer.get("kind", "vf") == "static":
+                primary_weight_fonts = dict(primary_layer["weight_paths"])
+                primary_resolved = {Path(p).resolve() for p in primary_weight_fonts.values()}
+            else:
+                primary_weight_fonts = {400: Path(primary_layer["path"])}
+                primary_resolved = {Path(primary_layer["path"]).resolve()}
+
+            extra_paths: List[Path] = []
+            seen_extra: set[Path] = set()
+            for layer in built_layers:
+                cand_list = (
+                    [Path(layer["path"])]
+                    if layer.get("kind", "vf") == "vf"
+                    else [Path(f["path"]) for f in layer.get("files", [])]
+                )
+                for cand in cand_list:
+                    rc = cand.resolve()
+                    if rc not in primary_resolved and rc not in seen_extra:
+                        seen_extra.add(rc)
+                        extra_paths.append(cand)
+
             cjk_fallback_report = build_cjk_fallback_font(
                 fallback_path=fb_path,
-                main_weight_fonts={400: Path(primary_vf_layer["path"])},
+                main_weight_fonts=primary_weight_fonts,
                 out_path=fallback_font_path,
                 strip_pua=not args.keep_pua,
                 extra_covered_fonts=extra_paths,
@@ -571,16 +568,16 @@ def main(argv: Optional[list[str]] = None) -> int:
         )
         out_zip_name = build_output_zip_name(resolved_module_name)
         out_zip_path = output_dir / out_zip_name
-        pack_report = inject_vf_fonts_and_pack(
+        pack_report = inject_layered_fonts_and_pack(
             mfga_zip=mfga_zip,
-            vf_layers=vf_layers,
+            layers=built_layers,
             output_zip=out_zip_path,
             work_dir=work_dir,
             module_name=resolved_module_name,
             keep_update_json=args.keep_update_json,
             fallback_font=fallback_font_path,
             fallback_filename=fallback_font_path.name if fallback_font_path is not None else "CustomCJK-Fallback.ttf",
-            replace_cjk=cjk_vf_file is not None,
+            replace_cjk=cjk_layer_spec is not None,
             module_description=resolved_module_description,
         )
     else:
@@ -716,10 +713,10 @@ def main(argv: Optional[list[str]] = None) -> int:
                     "digits": args.digits,
                     "cjk_fallback": args.cjk_fallback or "none",
                 },
-                vf_layers=vf_layers if use_output_vf else None,
+                vf_layers=built_layers if use_layered else None,
                 static_weight_fonts=(
                     None
-                    if use_output_vf
+                    if use_layered
                     else {w: built_fonts_dir / f"{w}.ttf" for w in TARGET_WEIGHTS}
                 ),
                 fallback_font=fallback_font_path,

@@ -84,10 +84,11 @@ class LayeredFontRenderer:
         fallback_fonts: Sequence[Path] = (),
     ) -> None:
         self.mode = mode
+        self._layer_specs: List[Dict[str, object]] = list(vf_layers or [])
         self.vf_layers = [
             Path(layer["path"])
-            for layer in (vf_layers or [])
-            if layer.get("path") is not None and Path(layer["path"]).is_file()
+            for layer in self._layer_specs
+            if layer.get("kind", "vf") == "vf" and layer.get("path") is not None and Path(layer["path"]).is_file()
         ]
         self.static_weight_fonts = {
             int(w): Path(p)
@@ -100,7 +101,12 @@ class LayeredFontRenderer:
         self._axes: Dict[Path, List[Tuple[str, float, float, float]]] = {}
         self._font_cache: Dict[Tuple[str, int, int], object] = {}
 
-        unique_paths = set(self.vf_layers) | set(self.static_weight_fonts.values()) | set(self.fallback_fonts)
+        unique_paths: set[Path] = set(self.vf_layers) | set(self.static_weight_fonts.values()) | set(self.fallback_fonts)
+        for layer in self._layer_specs:
+            if layer.get("kind") == "static":
+                for p in (layer.get("weight_paths") or {}).values():
+                    if p is not None and Path(p).is_file():
+                        unique_paths.add(Path(p))
         for p in unique_paths:
             self._inspect_font(p)
 
@@ -127,8 +133,17 @@ class LayeredFontRenderer:
 
     def _font_chain_for_weight(self, weight: int) -> List[Path]:
         chain: List[Path] = []
-        if self.mode == "variable-font" and self.vf_layers:
-            chain.extend(self.vf_layers)
+        if self._layer_specs and self.mode in {"variable-font", "hybrid-layered", "static-layered"}:
+            for layer in self._layer_specs:
+                if layer.get("kind", "vf") == "vf":
+                    p = layer.get("path")
+                    if p is not None and Path(p).is_file():
+                        chain.append(Path(p))
+                else:
+                    wp = {int(k): Path(v) for k, v in (layer.get("weight_paths") or {}).items() if Path(v).is_file()}
+                    if wp:
+                        chosen = wp[weight] if weight in wp else wp[min(wp.keys(), key=lambda w: abs(w - weight))]
+                        chain.append(chosen)
         elif self.static_weight_fonts:
             if weight in self.static_weight_fonts:
                 chain.append(self.static_weight_fonts[weight])
@@ -252,7 +267,12 @@ def _build_subtitle_lines(
     draw,
     max_width: float,
 ) -> List[str]:
-    mode_label = "True VF" if mode == "variable-font" else "Static 100-900"
+    mode_labels = {
+        "variable-font": "True VF",
+        "hybrid-layered": "Hybrid VF+Static",
+        "static-layered": "Static Layered",
+    }
+    mode_label = mode_labels.get(mode, "Static 100-900")
     parts = [
         f"Mode: {mode_label}",
         f"CJK: {inputs_summary.get('cjk', 'keep')}",
@@ -263,9 +283,20 @@ def _build_subtitle_lines(
     if fb and str(fb).lower() not in {"none", "keep", ""}:
         parts.append(f"Fallback: {fb}")
     if vf_layers:
-        layer_names = ", ".join(str(layer.get("filename", "")) for layer in vf_layers if layer.get("filename"))
-        if layer_names:
-            parts.append(f"Layers: {layer_names}")
+        layer_labels: List[str] = []
+        for layer in vf_layers:
+            if layer.get("kind", "vf") == "vf":
+                if layer.get("filename"):
+                    layer_labels.append(str(layer["filename"]))
+            else:
+                files = layer.get("files") or []
+                role = str(layer.get("role") or "static")
+                if len(files) == 1 and files[0].get("filename"):
+                    layer_labels.append(str(files[0]["filename"]))
+                elif files:
+                    layer_labels.append(f"{role}({len(files)} static)")
+        if layer_labels:
+            parts.append(f"Layers: {', '.join(layer_labels)}")
 
     sep = "  |  "
     lines: List[str] = []
