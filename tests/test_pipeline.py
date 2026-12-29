@@ -162,6 +162,14 @@ class TestDownloadAndWorkflow(unittest.TestCase):
         self.assertNotIn("actions/setup-python@v5", wf_text)
         self.assertNotIn("actions/upload-artifact@v4", wf_text)
 
+    def test_workflow_uploads_module_zip_directly(self) -> None:
+        wf_text = (REPO_ROOT / ".github" / "workflows" / "build-mfga.yml").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("path: dist/*.zip", wf_text)
+        self.assertIn("archive: false", wf_text)
+        self.assertNotIn("mfga-custom-module-", wf_text)
+
 
 class TestCjkFallback(unittest.TestCase):
     def test_cjk_fallback_only_fills_missing_codepoints(self) -> None:
