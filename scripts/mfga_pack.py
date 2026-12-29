@@ -254,7 +254,7 @@ def _find_fonts_xml(module_root: Path) -> Path:
 
 def add_fallback_family_to_fonts_xml(
     module_root: Path,
-    font_filename: str = "MiSansL3-Fallback.ttf",
+    font_filename: str = "CustomCJK-Fallback.ttf",
     lang: str = "zh",
 ) -> Dict[str, object]:
     """Append a <family> node for a standalone fallback font to the end of fonts.xml.
@@ -279,7 +279,7 @@ def add_fallback_family_to_fonts_xml(
         raise ValueError("fonts.xml 中未找到 </familyset> 结束标签")
 
     node = (
-        "    <!-- MiSans L3 fallback: only fills codepoints missing from main fonts -->\n"
+        "    <!-- Custom CJK fallback: only fills codepoints missing from main fonts -->\n"
         f'    <family lang="{xml_escape(lang)}">\n'
         f'        <font weight="400" style="normal">{xml_escape(font_filename)}</font>\n'
         "    </family>\n"
@@ -299,7 +299,7 @@ def inject_fonts_and_pack(
     module_name: Optional[str] = None,
     keep_update_json: bool = False,
     fallback_font: Optional[Path] = None,
-    fallback_filename: str = "MiSansL3-Fallback.ttf",
+    fallback_filename: str = "CustomCJK-Fallback.ttf",
 ) -> Dict[str, object]:
     """Extract MFGA base zip, replace 100..900.ttf, validate, and repackage flashable zip."""
     extract_dir = work_dir / "mfga_unpacked"
@@ -487,7 +487,7 @@ def inject_vf_fonts_and_pack(
     module_name: Optional[str] = None,
     keep_update_json: bool = False,
     fallback_font: Optional[Path] = None,
-    fallback_filename: str = "MiSansL3-Fallback.ttf",
+    fallback_filename: str = "CustomCJK-Fallback.ttf",
     replace_cjk: bool = True,
 ) -> Dict[str, object]:
     """Extract MFGA base zip, install true VF fonts, rewrite fonts.xml, remove static weights, and pack."""

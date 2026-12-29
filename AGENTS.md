@@ -17,14 +17,14 @@ Automated builder that replaces primary fonts (`100.ttf`–`900.ttf`) inside ups
 - **True VF output mode (`--output-vf`)**: when all active sources have `wght` VFs, keep them as single-axis (`wght`) VFs, normalize non-standard `wght` axes (e.g. `MiSansVF` `150..700` → CSS `100..900` via `fvar`+`avar`+`STAT`), separate Latin/CJK in `cmap` and `fonts.xml`, and remove unused upstream `100.ttf`–`900.ttf`. (MFGA WebUI `recolor_glyph.sh` only targets static `100.ttf`–`900.ttf`.)
 - **Multi-source merging**: `fontTools.merge.Merger` requires matching outline flavors (all TrueType `glyf` or all CFF) and matching UPM (normalized to the primary CJK font via `scale_upem`). Always drop `["vhea", "vmtx", "VORG", "DSIG"]` during merge so mismatched vertical tables do not raise `TypeError`.
 - **PUA cleanup**: strip PUA (`U+E000–U+F8FF`, `U+F0000–U+FFFFD`, `U+100000–U+10FFFD`) by default so main weights never shadow MFGA's built-in icon/number fonts (`Private-UseTest.ttf`, `ZUno-Number.ttf`).
-- **CJK fallback (`--cjk-fallback`)**: single-weight extension fonts like `misans-l3` (Regular only) must be passed via `--cjk-fallback`, never as the main CJK source. `build_cjk_fallback_font` subsets `fallback_cmap - main_cmap` into standalone `MiSansL3-Fallback.ttf` and appends a `<family lang="zh">` node at the end of `fonts.xml` without touching `100.ttf`–`900.ttf`.
+- **CJK fallback (`--cjk-fallback`)**: single-weight extension fonts like `misans-l3` (Regular only) must be passed via `--cjk-fallback`, never as the main CJK source. `resolve_single_weight` + `build_cjk_fallback_font` extracts weight `400`, subsets `fallback_cmap - main_cmap` into standalone `CustomCJK-Fallback.ttf`, and appends a `<family lang="zh">` node at the end of `fonts.xml` without touching `100.ttf`–`900.ttf`.
 
 ## Presets, Downloads & Packaging (`presets/fonts.json`, `scripts/mfga_pack.py`)
 
 - **Immutable preset URLs**: prefer pinned release archives (`releases/download/<tag>/...`) over mutable branch paths whose filenames embed variation axes (e.g. `google/fonts/main/...[axes].ttf`), since upstream axis changes rename files and cause 404s.
 - **GitHub token scope**: attach `Authorization: Bearer $GITHUB_TOKEN` only when `urlparse(url).hostname == "api.github.com"`. Sending a repo-scoped Actions `GITHUB_TOKEN` to public `github.com/.../releases/download/...` URLs returns HTTP 401/404.
 - **Update safety**: strip `updateJson` from `module.prop` by default (`--keep-update-json` overrides) so upstream MFGA updates do not overwrite custom fonts.
-- **Font licensing**: keep commercial or non-redistributable fonts (e.g. HarmonyOS Sans, Tsukushi A Round Gothic) out of git; supply them locally via `fonts/{cjk,latin,digits}/` and `local`.
+- **Font licensing**: keep commercial or non-redistributable fonts (e.g. HarmonyOS Sans, Tsukushi A Round Gothic) out of git; supply them locally via `fonts/{cjk,cjk-fallback,latin,digits}/` and `local`.
 
 ## Context Pointers
 

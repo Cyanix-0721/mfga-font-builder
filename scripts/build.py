@@ -23,6 +23,7 @@ from font_ops import (
     build_weight_fonts,
     find_variable_font,
     resolve_role_weights,
+    resolve_single_weight,
 )
 from mfga_pack import (
     download_file,
@@ -112,8 +113,8 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     parser.add_argument(
         "--cjk-fallback",
         default=None,
-        help="Optional CJK fallback font (preset name e.g. 'misans-l3', local path, or direct URL): "
-        "only fills codepoints missing from the main CJK fonts.",
+        help="Optional CJK fallback font (preset e.g. 'misans-l3', 'noto-sans-cjk-sc', 'misans', "
+        "'local' for fonts/cjk-fallback, local path, or direct URL): only fills codepoints missing from main fonts.",
     )
     parser.add_argument(
         "--latin",
@@ -287,10 +288,10 @@ def main(argv: Optional[list[str]] = None) -> int:
             )
             if fb_input is None:
                 raise ValueError(f"Invalid --cjk-fallback source: {args.cjk_fallback}")
-            fb_weights, fb_meta = resolve_role_weights(
-                "cjk-fallback", fb_input, work_dir, prefer_vf=fb_vf
+            fb_path, fb_meta = resolve_single_weight(
+                "cjk-fallback", fb_input, work_dir, target_weight=400, prefer_vf=fb_vf
             )
-            fallback_font_path = built_fonts_dir / "MiSansL3-Fallback.ttf"
+            fallback_font_path = built_fonts_dir / "CustomCJK-Fallback.ttf"
             primary_vf_layer = next(
                 (layer for layer in vf_layers if layer.get("role") == "cjk"),
                 vf_layers[0],
@@ -301,7 +302,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                 if Path(layer["path"]) != Path(primary_vf_layer["path"])
             ]
             cjk_fallback_report = build_cjk_fallback_font(
-                fallback_path=fb_weights[400],
+                fallback_path=fb_path,
                 main_weight_fonts={400: Path(primary_vf_layer["path"])},
                 out_path=fallback_font_path,
                 strip_pua=not args.keep_pua,
@@ -322,6 +323,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             module_name=args.module_name,
             keep_update_json=args.keep_update_json,
             fallback_font=fallback_font_path,
+            fallback_filename=fallback_font_path.name if fallback_font_path is not None else "CustomCJK-Fallback.ttf",
             replace_cjk=cjk_vf_file is not None,
         )
     else:
@@ -378,12 +380,12 @@ def main(argv: Optional[list[str]] = None) -> int:
             )
             if fb_input is None:
                 raise ValueError(f"Invalid --cjk-fallback source: {args.cjk_fallback}")
-            fb_weights, fb_meta = resolve_role_weights(
-                "cjk-fallback", fb_input, work_dir, prefer_vf=fb_vf
+            fb_path, fb_meta = resolve_single_weight(
+                "cjk-fallback", fb_input, work_dir, target_weight=400, prefer_vf=fb_vf
             )
-            fallback_font_path = built_fonts_dir / "MiSansL3-Fallback.ttf"
+            fallback_font_path = built_fonts_dir / "CustomCJK-Fallback.ttf"
             cjk_fallback_report = build_cjk_fallback_font(
-                fallback_path=fb_weights[400],
+                fallback_path=fb_path,
                 main_weight_fonts={w: built_fonts_dir / f"{w}.ttf" for w in TARGET_WEIGHTS},
                 out_path=fallback_font_path,
                 strip_pua=not args.keep_pua,
@@ -405,6 +407,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             module_name=args.module_name,
             keep_update_json=args.keep_update_json,
             fallback_font=fallback_font_path,
+            fallback_filename=fallback_font_path.name if fallback_font_path is not None else "CustomCJK-Fallback.ttf",
         )
 
     full_report = {

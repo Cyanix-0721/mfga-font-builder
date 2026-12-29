@@ -10,6 +10,8 @@ Thumbs.db
 # Keep directory structure markers, ignore user-dropped local font binaries by default
 fonts/cjk/*
 !fonts/cjk/.gitkeep
+fonts/cjk-fallback/*
+!fonts/cjk-fallback/.gitkeep
 fonts/latin/*
 !fonts/latin/.gitkeep
 fonts/digits/*

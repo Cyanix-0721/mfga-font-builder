@@ -492,6 +492,75 @@ def resolve_role_weights(
     return mapping, meta
 
 
+def resolve_single_weight(
+    role_name: str,
+    input_path: Path,
+    work_dir: Path,
+    target_weight: int = 400,
+    prefer_vf: bool = False,
+) -> Tuple[Path, Dict[str, object]]:
+    """Resolve an input font path/dir/zip into a single target static weight (default 400)."""
+    extract_dir = work_dir / f"extract_{role_name}"
+    files = collect_font_files(input_path, extract_dir)
+
+    vf_files = [
+        p for p in files if not ITALIC_PATTERN.search(p.stem) and is_variable_font(p)
+    ]
+    static_files = [p for p in files if p not in vf_files]
+
+    use_vf = bool(vf_files) and (prefer_vf or len(static_files) <= 1)
+    if use_vf or not static_files:
+        vf_chosen = sorted(
+            vf_files, key=lambda p: (0 if p.suffix.lower() == ".ttf" else 1, len(p.name))
+        )[0]
+        inst_dir = work_dir / f"vf_{role_name}"
+        inst_dir.mkdir(parents=True, exist_ok=True)
+        out_path = inst_dir / f"{target_weight}.ttf"
+        min_w, max_w = get_wght_axis_bounds(vf_chosen)
+        with TTFont(str(vf_chosen)) as vf:
+            pin_axes = {
+                axis.axisTag: float(axis.defaultValue)
+                for axis in vf["fvar"].axes
+                if axis.axisTag != "wght"
+            }
+            anchors = _extract_named_wght_anchors(vf)
+            use_anchors = (
+                len(anchors) >= 2
+                and any(abs(css_w - old_w) > 10.0 for css_w, old_w in anchors.items())
+            )
+            clamped = (
+                round(_interp_css_to_vf_wght(float(target_weight), anchors, min_w, max_w), 2)
+                if use_anchors
+                else max(min_w, min(max_w, float(target_weight)))
+            )
+            logger.info(
+                "Instantiating single weight %s from %s at wght=%s (target %s)",
+                target_weight,
+                vf_chosen.name,
+                clamped,
+                target_weight,
+            )
+            inst = instantiateVariableFont(
+                vf, {**pin_axes, "wght": clamped}, inplace=False
+            )
+            if "OS/2" in inst:
+                inst["OS/2"].usWeightClass = target_weight
+            inst.save(str(out_path))
+        return out_path, {
+            "mode": "variable-instantiated-single",
+            "source_file": vf_chosen.name,
+            "weight": target_weight,
+            "wght_coord": clamped,
+        }
+
+    chosen = pick_best_static_mapping(static_files)[target_weight]
+    return chosen, {
+        "mode": "static-mapped-single",
+        "source_file": chosen.name,
+        "weight": target_weight,
+    }
+
+
 def strip_pua_from_font(font: TTFont) -> int:
     """Remove Private Use Area codepoints from all cmap subtables in-place."""
     removed = 0

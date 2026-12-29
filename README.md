@@ -22,6 +22,7 @@
 | **MiSans** | 免费商用（小米） | 直接填预设 `misans` |
 | **MiSans L3** | 免费商用（小米） | 生僻字扩展，仅 Regular 单字重，不可单独作主字体；用 `--cjk-fallback misans-l3` 叠加补缺 |
 | **Google Noto Sans CJK SC** | SIL OFL 1.1 开源 | 直接填预设 `noto-sans-cjk-sc`（Android 默认中文） |
+| **霞鹜文楷（LXGW WenKai / GB）** | SIL OFL 1.1 开源 | 直接填预设 `lxgw-wenkai` 或 `lxgw-wenkai-gb`（大陆规范字形），静态 3 字重 |
 | **Google Roboto** | Apache 2.0 / OFL 开源 | 直接填预设 `roboto`（Android 默认拉丁/数字） |
 | **Google Sans / Google Sans Flex** | SIL OFL 1.1 开源 | 从 [Google Fonts](https://fonts.google.com/specimen/Google+Sans+Flex) 或 [google/fonts](https://github.com/google/fonts/tree/main/ofl/googlesans) 下载 TTF 放入 `fonts/latin/` |
 | **HarmonyOS Sans** | 免费商用（华为，非开源协议） | 从 [华为开发者联盟设计资源页](https://developer.huawei.com/consumer/cn/design/resource-V1/) 下载字体包放入 `fonts/cjk/`（或传直链） |
@@ -34,6 +35,7 @@ mfga-font-builder/
 ├── presets/fonts.json                 # 内置字体源预设（可扩展）
 ├── fonts/
 │   ├── cjk/                           # 放本地中文字体（TTF/OTF/VF 或 ZIP）
+│   ├── cjk-fallback/                  # 放本地中文回落补缺字体（仅补主字体缺失码位）
 │   ├── latin/                         # 放本地英文字体
 │   └── digits/                        # 放本地数字字体
 ├── scripts/
@@ -102,17 +104,26 @@ uv run --with-requirements requirements.txt python scripts/build.py \
 
 打包完成后的模块位于 `dist/` 目录，同时附带 `build-report.json` 记录字重映射与校验信息。
 
-### 5. 叠加 MiSans L3 生僻字兜底（可选）
+### 5. 叠加中文回落补缺字体（可选）
 
-MiSans L3 只有 Regular 单字重，**不能单独当主中文字体**，只能作为生僻字 fallback：只补主字体没有的码位（`fallback_cmap - main_cmap`），不会覆盖主字体已有的字形与字重。脚本会生成独立的 `MiSansL3-Fallback.ttf`，挂到 `fonts.xml` 末尾的 `<family lang="zh">` 节点。
+支持传入任意补缺字体（如 `misans-l3` 生僻字扩展、`noto-sans-cjk-sc`、`misans`、`local` 读取 `fonts/cjk-fallback/` 或任意直链）：只补主字体缺失的码位（`fallback_cmap - main_cmap`），不会覆盖主字体已有的字形与字重。脚本取 400 单字重生成独立的 `CustomCJK-Fallback.ttf`，挂到 `fonts.xml` 末尾的 `<family lang="zh">` 节点。
 
 ```bash
+# MiSans 主字体 + MiSans L3 生僻字补缺
 uv run --with-requirements requirements.txt python scripts/build.py \
   --cjk misans \
   --cjk-fallback misans-l3 \
   --latin follow-cjk \
   --digits follow-latin \
   --module-name "MFGA MiSans + L3"
+
+# 本地小字库中文字体 + Noto Sans CJK SC 补缺
+uv run --with-requirements requirements.txt python scripts/build.py \
+  --cjk local \
+  --cjk-fallback noto-sans-cjk-sc \
+  --latin follow-cjk \
+  --digits follow-latin \
+  --module-name "MFGA Local + Noto Fallback"
 ```
 
 ## 使用 GitHub Actions 手动 CI 打包
@@ -121,8 +132,8 @@ uv run --with-requirements requirements.txt python scripts/build.py \
 2. 打开仓库的 **Actions** → 选择 **Build Custom MFGA Font Module** → 点击 **Run workflow**。
 3. 在表单中填写参数：
    - `mfga_source` / `custom_mfga_url`：下拉选 `latest-selfuse`（默认，自动拉取上游最新 `MFGA-SELFUSE` 资产）或 `latest`；如需指定 Release `.zip` 直链，填在 `custom_mfga_url`（非空时覆盖下拉框）。
-   - `cjk_source` / `custom_cjk_url`：下拉选预设名（`misans`、`noto-sans-cjk-sc`）、`local`（读取 `fonts/cjk/`）或 `keep`（不替换中文）；如需自定义直链，填在 `custom_cjk_url`。
-   - `include_misans_l3_fallback`：勾选后追加 `--cjk-fallback misans-l3`，以 MiSans L3 只补主字体缺失的 GB18030-2022 生僻字码位（默认 false）。
+   - `cjk_source` / `custom_cjk_url`：下拉选预设名（`misans`、`noto-sans-cjk-sc`、`lxgw-wenkai`、`lxgw-wenkai-gb`）、`local`（读取 `fonts/cjk/`）或 `keep`（不替换中文）；如需自定义直链，填在 `custom_cjk_url`。
+   - `cjk_fallback_source` / `custom_cjk_fallback_url`：下拉选 `none`（默认）、`misans-l3`、`noto-sans-cjk-sc`、`misans`、`lxgw-wenkai`、`lxgw-wenkai-gb`、`local`（读取 `fonts/cjk-fallback/`），或填自定义直链；仅补主字体缺失码位，不改主字重。
    - `latin_source` / `custom_latin_url`：下拉选 `follow-cjk`、预设名（`google-sans-flex`、`google-sans`、`roboto`、`inter`、`misans`、`jetbrains-mono`）、`local` 或 `keep`；如需自定义直链，填在 `custom_latin_url`。
    - `digits_source` / `custom_digits_url`：下拉选 `follow-latin`、`follow-cjk`、预设名（`google-sans-flex`、`google-sans`、`roboto`、`jetbrains-mono`、`inter`、`misans`）、`local` 或 `keep`；如需自定义直链，填在 `custom_digits_url`。
    - `prefer_vf`：默认勾选（所选字体源均为 VF 时直接输出真 VF 模块并改写 `fonts.xml`）。
@@ -136,7 +147,7 @@ uv run --with-requirements requirements.txt python scripts/build.py \
 | :--- | :--- | :--- |
 | `--mfga-source` | `latest-selfuse` | `latest-selfuse`、`latest`、直链 URL 或本地 `.zip` 路径 |
 | `--cjk` | `misans` | 预设名、`local`、`keep`、本地路径或直链 URL |
-| `--cjk-fallback` | 无 | 可选 CJK 生僻字兜底来源（如 `misans-l3`、本地路径或直链 URL）；只补主字体缺失码位，不改主字重 |
+| `--cjk-fallback` | 无 | 可选中文回落补缺来源（如 `misans-l3`、`noto-sans-cjk-sc`、`misans`、`local` 读取 `fonts/cjk-fallback/`、本地路径或直链 URL）；仅取 400 单字重补主字体缺失码位，不改主字重 |
 | `--latin` | `follow-cjk` | `follow-cjk`、预设名、`local`、本地路径或直链 URL |
 | `--digits` | `follow-latin` | `follow-latin`、预设名、`local`、本地路径或直链 URL |
 | `--digits-include-punct` | `false` | 独立数字字体是否同时接管 `. , : % + -` 等数字常用符号 |

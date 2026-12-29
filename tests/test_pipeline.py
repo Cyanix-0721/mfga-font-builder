@@ -209,6 +209,33 @@ class TestWeightMapping(unittest.TestCase):
             self.assertEqual(mapping[800].name, "MiSans-Bold.ttf")
             self.assertEqual(mapping[900].name, "MiSans-Heavy.ttf")
 
+    def test_lxgw_wenkai_prefers_proportional_over_mono(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            names = [
+                "LXGWWenKai-Light.ttf",
+                "LXGWWenKai-Regular.ttf",
+                "LXGWWenKai-Medium.ttf",
+                "LXGWWenKaiMono-Light.ttf",
+                "LXGWWenKaiMono-Regular.ttf",
+                "LXGWWenKaiMono-Medium.ttf",
+            ]
+            paths = []
+            for n in names:
+                p = d / n
+                p.write_bytes(b"")
+                paths.append(p)
+
+            mapping = font_ops.pick_best_static_mapping(paths)
+            self.assertEqual(mapping[100].name, "LXGWWenKai-Light.ttf")
+            self.assertEqual(mapping[200].name, "LXGWWenKai-Light.ttf")
+            self.assertEqual(mapping[300].name, "LXGWWenKai-Light.ttf")
+            self.assertEqual(mapping[400].name, "LXGWWenKai-Regular.ttf")
+            for w in (500, 600, 700, 800, 900):
+                self.assertEqual(mapping[w].name, "LXGWWenKai-Medium.ttf")
+            for p in mapping.values():
+                self.assertNotIn("Mono", p.name)
+
 
 class TestMfgaPatching(unittest.TestCase):
     def test_patch_module_prop_strips_update_json(self) -> None:
@@ -427,16 +454,28 @@ class TestDownloadAndWorkflow(unittest.TestCase):
             elif current_key is not None:
                 blocks[current_key] += line + "\n"
 
-        for key in ("mfga_source", "cjk_source", "latin_source", "digits_source"):
+        for key in ("mfga_source", "cjk_source", "cjk_fallback_source", "latin_source", "digits_source"):
             self.assertIn(key, blocks)
             self.assertIn("type: choice", blocks[key])
 
-        for key in ("custom_mfga_url", "custom_cjk_url", "custom_latin_url", "custom_digits_url"):
+        for key in (
+            "custom_mfga_url",
+            "custom_cjk_url",
+            "custom_cjk_fallback_url",
+            "custom_latin_url",
+            "custom_digits_url",
+        ):
             self.assertIn(key, blocks)
             self.assertIn("type: string", blocks[key])
             self.assertIn(f"inputs.{key}", wf_text)
 
-        for role, block_key in (("cjk", "cjk_source"), ("latin", "latin_source"), ("digits", "digits_source")):
+        self.assertNotIn("include_misans_l3_fallback", wf_text)
+        for role, block_key in (
+            ("cjk", "cjk_source"),
+            ("cjk-fallback", "cjk_fallback_source"),
+            ("latin", "latin_source"),
+            ("digits", "digits_source"),
+        ):
             for preset_name, item in presets.items():
                 if role in item.get("roles", []):
                     self.assertIn(f"- {preset_name}", blocks[block_key])
@@ -569,7 +608,7 @@ class TestTrueVariableFontMode(unittest.TestCase):
 
             out_vf = d / "out_vf"
             layers, _ = font_ops.build_vf_fonts(out_vf, cjk_vf=cjk_p, latin_vf=lat_p, digits_vf=lat_p)
-            fb_out = out_vf / "MiSansL3-Fallback.ttf"
+            fb_out = out_vf / "CustomCJK-Fallback.ttf"
             fb_rep = font_ops.build_cjk_fallback_font(
                 fb_src,
                 main_weight_fonts={400: layers[1]["path"]},
@@ -634,7 +673,7 @@ class TestTrueVariableFontMode(unittest.TestCase):
                 names = set(zf.namelist())
                 self.assertIn("system/fonts/CustomLatin-VF.ttf", names)
                 self.assertIn("system/fonts/CustomCJK-VF.ttf", names)
-                self.assertIn("system/fonts/MiSansL3-Fallback.ttf", names)
+                self.assertIn("system/fonts/CustomCJK-Fallback.ttf", names)
                 self.assertNotIn("system/fonts/200.ttf", names)
                 self.assertNotIn("system/fonts/400.ttf", names)
                 self.assertNotIn("system/fonts/700.ttf", names)
@@ -654,7 +693,7 @@ class TestTrueVariableFontMode(unittest.TestCase):
             self.assertEqual(zh_multi.find("font").text.strip().splitlines()[0].strip(), "CustomCJK-VF.ttf")
             zh_hans = [f for f in fams if f.get("lang") == "zh-Hans"][0]
             self.assertEqual(zh_hans.find("font").text.strip().splitlines()[0].strip(), "CustomCJK-VF.ttf")
-            self.assertEqual(fams[-1].find("font").text.strip(), "MiSansL3-Fallback.ttf")
+            self.assertEqual(fams[-1].find("font").text.strip(), "CustomCJK-Fallback.ttf")
 
 
 class TestCjkFallback(unittest.TestCase):
@@ -672,7 +711,7 @@ class TestCjkFallback(unittest.TestCase):
 
             fallback_src = d / "MiSansL3.otf"
             _write_test_font(fallback_src, [0x4E00, 0x20000], 400)
-            fallback_out = built_dir / "MiSansL3-Fallback.ttf"
+            fallback_out = built_dir / "CustomCJK-Fallback.ttf"
 
             report = font_ops.build_cjk_fallback_font(fallback_src, main_fonts, fallback_out)
             self.assertTrue(report["generated"])
@@ -722,14 +761,40 @@ class TestCjkFallback(unittest.TestCase):
                 fallback_font=fallback_out,
             )
             self.assertTrue(pack["fallback"]["inserted"])
-            self.assertIn("system/fonts/MiSansL3-Fallback.ttf", zipfile.ZipFile(out_zip).namelist())
+            self.assertIn("system/fonts/CustomCJK-Fallback.ttf", zipfile.ZipFile(out_zip).namelist())
 
             with zipfile.ZipFile(out_zip) as zf:
                 xml_bytes = zf.read("fonts.xml")
             root = ET.fromstring(xml_bytes)
             last_family = root.findall("family")[-1]
             self.assertEqual(last_family.get("lang"), "zh")
-            self.assertEqual(last_family.find("font").text, "MiSansL3-Fallback.ttf")
+            self.assertEqual(last_family.find("font").text, "CustomCJK-Fallback.ttf")
+
+    def test_resolve_single_weight_instantiates_only_target_weight_for_vf(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            vf_path = d / "MiSansVF-test.ttf"
+            _write_test_vf(
+                vf_path,
+                [0x4E2D],
+                wght_range=(150.0, 330.0, 700.0),
+                instances=TestTrueVariableFontMode._MISANS_INSTANCES,
+            )
+            work_dir = d / "work"
+            out_path, meta = font_ops.resolve_single_weight(
+                "cjk-fallback",
+                vf_path,
+                work_dir,
+                target_weight=400,
+                prefer_vf=True,
+            )
+            self.assertEqual(meta["mode"], "variable-instantiated-single")
+            self.assertEqual(out_path.name, "400.ttf")
+            written = sorted(p.name for p in (work_dir / "vf_cjk-fallback").iterdir())
+            self.assertEqual(written, ["400.ttf"])
+            with TTFont(str(out_path)) as inst:
+                self.assertNotIn("fvar", inst)
+                self.assertEqual(inst["OS/2"].usWeightClass, 400)
 
     def test_misans_l3_preset_is_fallback_only(self) -> None:
         presets = json.loads((REPO_ROOT / "presets" / "fonts.json").read_text(encoding="utf-8"))

@@ -24,6 +24,8 @@ on:
         options:
           - misans
           - noto-sans-cjk-sc
+          - lxgw-wenkai
+          - lxgw-wenkai-gb
           - local
           - keep
       custom_cjk_url:
@@ -31,11 +33,24 @@ on:
         required: false
         default: ""
         type: string
-      include_misans_l3_fallback:
-        description: "叠加 MiSans L3 生僻字扩展（GB18030-2022，仅补主字体缺失码位）"
+      cjk_fallback_source:
+        description: "中文回落补缺字体预设（仅补主字体缺失码位，不改主字重；local 读取 fonts/cjk-fallback）"
         required: false
-        default: false
-        type: boolean
+        default: "none"
+        type: choice
+        options:
+          - none
+          - misans-l3
+          - noto-sans-cjk-sc
+          - misans
+          - lxgw-wenkai
+          - lxgw-wenkai-gb
+          - local
+      custom_cjk_fallback_url:
+        description: "自定义中文回落补缺字体直链 URL（选填，填写后覆盖 cjk_fallback_source）"
+        required: false
+        default: ""
+        type: string
       latin_source:
         description: "英文字体来源预设（local 读取 fonts/latin，keep 保留上游）"
         required: true
@@ -49,6 +64,8 @@ on:
           - inter
           - misans
           - jetbrains-mono
+          - lxgw-wenkai
+          - lxgw-wenkai-gb
           - local
           - keep
       custom_latin_url:
@@ -70,6 +87,8 @@ on:
           - jetbrains-mono
           - inter
           - misans
+          - lxgw-wenkai
+          - lxgw-wenkai-gb
           - local
           - keep
       custom_digits_url:
@@ -137,13 +156,15 @@ jobs:
           STRIP_PUA: ${{ inputs.strip_pua }}
           PREFER_VF: ${{ inputs.prefer_vf }}
           DIGITS_INCLUDE_PUNCT: ${{ inputs.digits_include_punct }}
-          INCLUDE_MISANS_L3_FALLBACK: ${{ inputs.include_misans_l3_fallback }}
+          CJK_FALLBACK_SOURCE: ${{ inputs.cjk_fallback_source }}
+          CUSTOM_CJK_FALLBACK_URL: ${{ inputs.custom_cjk_fallback_url }}
         run: |
           trim() { printf '%s' "$1" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//'; }
           MFGA_VAL="$(trim "$CUSTOM_MFGA_URL")";     MFGA_VAL="${MFGA_VAL:-$MFGA_SOURCE}"
           CJK_VAL="$(trim "$CUSTOM_CJK_URL")";       CJK_VAL="${CJK_VAL:-$CJK_SOURCE}"
           LATIN_VAL="$(trim "$CUSTOM_LATIN_URL")";   LATIN_VAL="${LATIN_VAL:-$LATIN_SOURCE}"
           DIGITS_VAL="$(trim "$CUSTOM_DIGITS_URL")"; DIGITS_VAL="${DIGITS_VAL:-$DIGITS_SOURCE}"
+          CJK_FALLBACK_VAL="$(trim "$CUSTOM_CJK_FALLBACK_URL")"; CJK_FALLBACK_VAL="${CJK_FALLBACK_VAL:-$CJK_FALLBACK_SOURCE}"
           args=(
             --mfga-source "$MFGA_VAL"
             --cjk "$CJK_VAL"
@@ -162,8 +183,8 @@ jobs:
           if [ "$DIGITS_INCLUDE_PUNCT" = "true" ]; then
             args+=(--digits-include-punct)
           fi
-          if [ "$INCLUDE_MISANS_L3_FALLBACK" = "true" ]; then
-            args+=(--cjk-fallback misans-l3)
+          if [ -n "$CJK_FALLBACK_VAL" ] && [ "$CJK_FALLBACK_VAL" != "none" ] && [ "$CJK_FALLBACK_VAL" != "keep" ]; then
+            args+=(--cjk-fallback "$CJK_FALLBACK_VAL")
           fi
           python3 scripts/build.py "${args[@]}"
 
