@@ -4,14 +4,32 @@ on:
   workflow_dispatch:
     inputs:
       mfga_source:
-        description: "MFGA 基准包：latest-selfuse / latest / 直链 URL"
+        description: "MFGA 基准包预设（如需指定直链请填下方 custom_mfga_url）"
         required: true
         default: "latest-selfuse"
+        type: choice
+        options:
+          - latest-selfuse
+          - latest
+      custom_mfga_url:
+        description: "自定义 MFGA 基准包直链 URL（选填，填写后覆盖 mfga_source）"
+        required: false
+        default: ""
         type: string
       cjk_source:
-        description: "中文字体来源：预设名(misans/noto-sans-cjk-sc) / local / keep / 直链 URL"
+        description: "中文字体来源预设（local 读取 fonts/cjk，keep 保留上游）"
         required: true
         default: "misans"
+        type: choice
+        options:
+          - misans
+          - noto-sans-cjk-sc
+          - local
+          - keep
+      custom_cjk_url:
+        description: "自定义中文字体直链 URL（选填，填写后覆盖 cjk_source）"
+        required: false
+        default: ""
         type: string
       include_misans_l3_fallback:
         description: "叠加 MiSans L3 生僻字扩展（GB18030-2022，仅补主字体缺失码位）"
@@ -19,27 +37,58 @@ on:
         default: false
         type: boolean
       latin_source:
-        description: "英文字体来源：follow-cjk / 预设名(google-sans/google-sans-flex/roboto/inter/misans) / local / keep / 直链 URL"
+        description: "英文字体来源预设（local 读取 fonts/latin，keep 保留上游）"
         required: true
         default: "follow-cjk"
+        type: choice
+        options:
+          - follow-cjk
+          - google-sans-flex
+          - google-sans
+          - roboto
+          - inter
+          - misans
+          - jetbrains-mono
+          - local
+          - keep
+      custom_latin_url:
+        description: "自定义英文字体直链 URL（选填，填写后覆盖 latin_source）"
+        required: false
+        default: ""
         type: string
       digits_source:
-        description: "数字字体来源：follow-latin / follow-cjk / 预设名(google-sans/google-sans-flex/roboto/jetbrains-mono/inter) / local / keep / 直链 URL"
+        description: "数字字体来源预设（local 读取 fonts/digits，keep 保留上游）"
         required: true
         default: "follow-latin"
+        type: choice
+        options:
+          - follow-latin
+          - follow-cjk
+          - google-sans-flex
+          - google-sans
+          - roboto
+          - jetbrains-mono
+          - inter
+          - misans
+          - local
+          - keep
+      custom_digits_url:
+        description: "自定义数字字体直链 URL（选填，填写后覆盖 digits_source）"
+        required: false
+        default: ""
         type: string
       module_name:
         description: "打包后的模块显示名称（写入 module.prop）"
         required: true
         default: "MFGA MiSans"
         type: string
-      strip_pua:
-        description: "自动清理主字体 PUA 私用区码位（推荐勾选，避免覆盖 MFGA 图标）"
+      prefer_vf:
+        description: "优先使用可变字体（所选字体均为 VF 时直接输出真可变字体模块并改写 fonts.xml，体积更小且支持无极调字重）"
         required: false
         default: true
         type: boolean
-      prefer_vf:
-        description: "优先使用可变字体（所选字体均为 VF 时直接输出真可变字体模块并改写 fonts.xml，体积更小且支持无极调字重）"
+      strip_pua:
+        description: "自动清理主字体 PUA 私用区码位（推荐勾选，避免覆盖 MFGA 图标）"
         required: false
         default: true
         type: boolean
@@ -77,20 +126,29 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           MFGA_SOURCE: ${{ inputs.mfga_source }}
+          CUSTOM_MFGA_URL: ${{ inputs.custom_mfga_url }}
           CJK_SOURCE: ${{ inputs.cjk_source }}
+          CUSTOM_CJK_URL: ${{ inputs.custom_cjk_url }}
           LATIN_SOURCE: ${{ inputs.latin_source }}
+          CUSTOM_LATIN_URL: ${{ inputs.custom_latin_url }}
           DIGITS_SOURCE: ${{ inputs.digits_source }}
+          CUSTOM_DIGITS_URL: ${{ inputs.custom_digits_url }}
           MODULE_NAME: ${{ inputs.module_name }}
           STRIP_PUA: ${{ inputs.strip_pua }}
           PREFER_VF: ${{ inputs.prefer_vf }}
           DIGITS_INCLUDE_PUNCT: ${{ inputs.digits_include_punct }}
           INCLUDE_MISANS_L3_FALLBACK: ${{ inputs.include_misans_l3_fallback }}
         run: |
+          trim() { printf '%s' "$1" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//'; }
+          MFGA_VAL="$(trim "$CUSTOM_MFGA_URL")";     MFGA_VAL="${MFGA_VAL:-$MFGA_SOURCE}"
+          CJK_VAL="$(trim "$CUSTOM_CJK_URL")";       CJK_VAL="${CJK_VAL:-$CJK_SOURCE}"
+          LATIN_VAL="$(trim "$CUSTOM_LATIN_URL")";   LATIN_VAL="${LATIN_VAL:-$LATIN_SOURCE}"
+          DIGITS_VAL="$(trim "$CUSTOM_DIGITS_URL")"; DIGITS_VAL="${DIGITS_VAL:-$DIGITS_SOURCE}"
           args=(
-            --mfga-source "$MFGA_SOURCE"
-            --cjk "$CJK_SOURCE"
-            --latin "$LATIN_SOURCE"
-            --digits "$DIGITS_SOURCE"
+            --mfga-source "$MFGA_VAL"
+            --cjk "$CJK_VAL"
+            --latin "$LATIN_VAL"
+            --digits "$DIGITS_VAL"
             --module-name "$MODULE_NAME"
             --output-dir dist
             --clean

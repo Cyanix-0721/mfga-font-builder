@@ -120,11 +120,12 @@ uv run --with-requirements requirements.txt python scripts/build.py \
 1. 将本仓库推送到你自己的 GitHub 仓库（如需使用本地字体，也可先将字体文件提交到 `fonts/cjk/`、`fonts/latin/` 或 `fonts/digits/`，注意版权许可）。
 2. 打开仓库的 **Actions** → 选择 **Build Custom MFGA Font Module** → 点击 **Run workflow**。
 3. 在表单中填写参数：
-   - `mfga_source`：默认 `latest-selfuse`（自动拉取上游最新 `MFGA-SELFUSE` 资产），也可填指定 Release `.zip` 直链。
-   - `cjk_source`：填预设名（如 `misans`、`noto-sans-cjk-sc`）、`local`（读取 `fonts/cjk/`）、`keep`（不替换中文）或任意直链 URL。
+   - `mfga_source` / `custom_mfga_url`：下拉选 `latest-selfuse`（默认，自动拉取上游最新 `MFGA-SELFUSE` 资产）或 `latest`；如需指定 Release `.zip` 直链，填在 `custom_mfga_url`（非空时覆盖下拉框）。
+   - `cjk_source` / `custom_cjk_url`：下拉选预设名（`misans`、`noto-sans-cjk-sc`）、`local`（读取 `fonts/cjk/`）或 `keep`（不替换中文）；如需自定义直链，填在 `custom_cjk_url`。
    - `include_misans_l3_fallback`：勾选后追加 `--cjk-fallback misans-l3`，以 MiSans L3 只补主字体缺失的 GB18030-2022 生僻字码位（默认 false）。
-   - `latin_source`：填 `follow-cjk`、预设名（如 `roboto`、`inter`、`misans`）、`local`（读取 `fonts/latin/`）或直链 URL。
-   - `digits_source`：填 `follow-latin`、预设名（如 `roboto`、`jetbrains-mono`、`inter`）、`local`（读取 `fonts/digits/`）或直链 URL。
+   - `latin_source` / `custom_latin_url`：下拉选 `follow-cjk`、预设名（`google-sans-flex`、`google-sans`、`roboto`、`inter`、`misans`、`jetbrains-mono`）、`local` 或 `keep`；如需自定义直链，填在 `custom_latin_url`。
+   - `digits_source` / `custom_digits_url`：下拉选 `follow-latin`、`follow-cjk`、预设名（`google-sans-flex`、`google-sans`、`roboto`、`jetbrains-mono`、`inter`、`misans`）、`local` 或 `keep`；如需自定义直链，填在 `custom_digits_url`。
+   - `prefer_vf`：默认勾选（所选字体源均为 VF 时直接输出真 VF 模块并改写 `fonts.xml`）。
    - `strip_pua`：默认勾选（清理私用区冲突）。
    - `publish_release`：勾选后会自动创建 GitHub Release 并挂载打包好的 `.zip`（默认仅作为 Workflow Artifact 保留）。
 4. 运行完成后，在当前 Workflow Run 页面的 **Artifacts** 区域下载模块 `.zip`。

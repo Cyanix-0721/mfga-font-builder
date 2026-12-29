@@ -410,6 +410,37 @@ class TestDownloadAndWorkflow(unittest.TestCase):
         self.assertIn("default: true", block)
         self.assertIn("--output-vf", wf_text)
 
+    def test_workflow_choice_inputs_and_custom_url_overrides(self) -> None:
+        wf_text = (REPO_ROOT / ".github" / "workflows" / "build-mfga.yml").read_text(
+            encoding="utf-8"
+        )
+        presets = json.loads((REPO_ROOT / "presets" / "fonts.json").read_text(encoding="utf-8"))
+
+        # Split top-level input blocks (6-space indentation) under workflow_dispatch.inputs.
+        inputs_section = wf_text.split("    inputs:\n", 1)[1].split("\npermissions:", 1)[0]
+        blocks: dict[str, str] = {}
+        current_key = None
+        for line in inputs_section.splitlines():
+            if line.startswith("      ") and not line.startswith("        ") and line.rstrip().endswith(":"):
+                current_key = line.strip()[:-1]
+                blocks[current_key] = line + "\n"
+            elif current_key is not None:
+                blocks[current_key] += line + "\n"
+
+        for key in ("mfga_source", "cjk_source", "latin_source", "digits_source"):
+            self.assertIn(key, blocks)
+            self.assertIn("type: choice", blocks[key])
+
+        for key in ("custom_mfga_url", "custom_cjk_url", "custom_latin_url", "custom_digits_url"):
+            self.assertIn(key, blocks)
+            self.assertIn("type: string", blocks[key])
+            self.assertIn(f"inputs.{key}", wf_text)
+
+        for role, block_key in (("cjk", "cjk_source"), ("latin", "latin_source"), ("digits", "digits_source")):
+            for preset_name, item in presets.items():
+                if role in item.get("roles", []):
+                    self.assertIn(f"- {preset_name}", blocks[block_key])
+
 
 class TestTrueVariableFontMode(unittest.TestCase):
     _MISANS_INSTANCES = [
