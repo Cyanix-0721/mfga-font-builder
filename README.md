@@ -106,7 +106,7 @@ uv run --with-requirements requirements.txt python scripts/build.py \
   --digits follow-latin
 ```
 
-打包完成后的模块位于 `dist/` 目录，同时附带 `build-report.json` 记录字重映射与校验信息。
+打包完成后的模块位于 `dist/` 目录，同时附带 `build-report.json` 记录字重映射与校验信息，并默认渲染一张多字重样本预览图 `preview.png`（含 `100–900` 字重梯度、浅色/深色对比与中文回落抽样）。
 
 ### 5. 叠加中文回落补缺字体（可选）
 
@@ -143,7 +143,7 @@ uv run --with-requirements requirements.txt python scripts/build.py \
    - `prefer_vf`：默认勾选（所选字体源均为 VF 时直接输出真 VF 模块并改写 `fonts.xml`）。
    - `strip_pua`：默认勾选（清理私用区冲突）。
    - `publish_release`：勾选后会自动创建 GitHub Release 并挂载打包好的 `.zip`（默认仅作为 Workflow Artifact 保留）。
-4. 运行完成后，在当前 Workflow Run 页面的 **Artifacts** 区域下载模块 `.zip`。
+4. 运行完成后，在当前 Workflow Run 页面的 **Artifacts** 区域下载模块 `.zip` 与独立的 `preview.png` 样本预览图（若勾选 `publish_release`，预览图也会直接显示在 Release 说明里）。
 
 ## 常用参数说明（`scripts/build.py`）
 
@@ -160,6 +160,7 @@ uv run --with-requirements requirements.txt python scripts/build.py \
 | `--keep-pua` | `false` | 保留主字体原有私用区（PUA）码位（默认自动清理） |
 | `--module-name` | `MFGA Custom Font` | 写入 `module.prop` 的模块显示名称 |
 | `--keep-update-json` | `false` | 保留 `module.prop` 中的 `updateJson`（默认移除，防止被上游在线更新覆盖） |
+| `--no-preview` | `false` | 跳过生成 `dist/preview.png` 多字重样本预览图 |
 | `--output-dir` | `dist` | 输出目录 |
 
 ## 刷入与使用提示

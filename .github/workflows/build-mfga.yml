@@ -212,6 +212,15 @@ jobs:
           archive: false
           retention-days: 30
 
+      - name: Upload font preview image
+        uses: actions/upload-artifact@v7
+        with:
+          name: preview.png
+          path: dist/preview.png
+          archive: false
+          if-no-files-found: ignore
+          retention-days: 30
+
       - name: Publish GitHub Release (optional)
         if: ${{ inputs.publish_release }}
         env:
@@ -220,6 +229,12 @@ jobs:
         run: |
           TAG="build-$(date -u +%Y%m%d-%H%M%S)-r${GITHUB_RUN_NUMBER}"
           ZIP_FILE="$(ls dist/*.zip | head -n 1)"
-          gh release create "$TAG" "$ZIP_FILE" dist/build-report.json \
+          ASSETS=("$ZIP_FILE" "dist/build-report.json")
+          NOTES="Built via GitHub Actions manual workflow."
+          if [ -f dist/preview.png ]; then
+            ASSETS+=("dist/preview.png")
+            NOTES+=$'\n\n'"![Font Preview](https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/preview.png)"
+          fi
+          gh release create "$TAG" "${ASSETS[@]}" \
             --title "${MODULE_NAME} (${TAG})" \
-            --notes "Built via GitHub Actions manual workflow."
+            --notes "$NOTES"

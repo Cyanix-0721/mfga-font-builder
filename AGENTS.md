@@ -9,7 +9,8 @@ Automated builder that replaces primary fonts (`100.ttf`–`900.ttf`) inside ups
   uv run --with-requirements requirements.txt python -m unittest discover -s tests -v
   ```
 - On Windows sandboxes where the default uv cache fails with `os error 5`, pass `--cache-dir .uv-cache` (already in `.gitignore`).
-- Keep `tests/test_pipeline.py` offline and limited to `requirements.txt` packages (`fonttools`, `brotli`, `requests` — no `pyyaml`).
+- Keep `tests/test_pipeline.py` offline and limited to `requirements.txt` packages (`fonttools`, `brotli`, `requests`, `pillow` — no `pyyaml`).
+- `scripts/font_preview.py` renders `dist/preview.png` via Pillow with `cmap`-layered baseline alignment (`anchor="ls"`) and VF `wght` axis control; preview errors warn and never block module packaging (`--no-preview` skips).
 
 ## Font Pipeline Invariants (`scripts/font_ops.py`)
 

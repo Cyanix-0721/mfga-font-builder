@@ -8,8 +8,9 @@ import json
 import logging
 import shutil
 import sys
+import zipfile
 from pathlib import Path
-from typing import Dict, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPT_DIR.parent
@@ -25,6 +26,7 @@ from font_ops import (
     resolve_role_weights,
     resolve_single_weight,
 )
+from font_preview import generate_preview_image
 from mfga_pack import (
     download_file,
     fetch_or_locate_mfga_zip,
@@ -206,7 +208,34 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         action="store_true",
         help="Clean working directory before building.",
     )
+    parser.add_argument(
+        "--no-preview",
+        action="store_true",
+        help="Skip generating dist/preview.png specimen image.",
+    )
     return parser.parse_args(argv)
+
+
+def _extract_upstream_cjk_preview_font(mfga_zip: Path, dest: Path) -> Optional[Path]:
+    """Extract upstream MFGA 400.ttf for preview fallback when cjk=keep."""
+    try:
+        from fontTools.ttLib import TTFont
+
+        with zipfile.ZipFile(mfga_zip, "r") as zf:
+            candidates = [name for name in zf.namelist() if Path(name).name == "400.ttf"]
+            if not candidates:
+                return None
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            with zf.open(candidates[0]) as src, open(dest, "wb") as out:
+                shutil.copyfileobj(src, out)
+        with TTFont(str(dest), lazy=True) as font:
+            cmap = font.getBestCmap() or {}
+            if any(0x4E00 <= cp <= 0x9FFF for cp in cmap):
+                return dest
+        return None
+    except Exception as exc:
+        logger.debug("Could not extract upstream CJK preview font: %s", exc)
+        return None
 
 
 def main(argv: Optional[list[str]] = None) -> int:
@@ -478,6 +507,41 @@ def main(argv: Optional[list[str]] = None) -> int:
             fallback_filename=fallback_font_path.name if fallback_font_path is not None else "CustomCJK-Fallback.ttf",
         )
 
+    if args.no_preview:
+        preview_report: Dict[str, object] = {"generated": False, "reason": "disabled"}
+    else:
+        preview_path = output_dir / "preview.png"
+        extra_preview_fallbacks: List[Path] = []
+        if cjk_path is None:
+            upstream_cjk = _extract_upstream_cjk_preview_font(
+                mfga_zip, work_dir / "preview_upstream_cjk.ttf"
+            )
+            if upstream_cjk is not None:
+                extra_preview_fallbacks.append(upstream_cjk)
+        try:
+            preview_report = generate_preview_image(
+                preview_path,
+                mode=build_mode,
+                module_name=args.module_name,
+                inputs_summary={
+                    "cjk": args.cjk,
+                    "latin": args.latin,
+                    "digits": args.digits,
+                    "cjk_fallback": args.cjk_fallback or "none",
+                },
+                vf_layers=vf_layers if use_output_vf else None,
+                static_weight_fonts=(
+                    None
+                    if use_output_vf
+                    else {w: built_fonts_dir / f"{w}.ttf" for w in TARGET_WEIGHTS}
+                ),
+                fallback_font=fallback_font_path,
+                extra_fallback_fonts=extra_preview_fallbacks,
+            )
+        except Exception as exc:
+            logger.warning("Preview image generation failed (%s); continuing.", exc)
+            preview_report = {"generated": False, "error": str(exc)}
+
     full_report = {
         "mode": build_mode,
         "inputs": {
@@ -494,6 +558,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         "font_build": font_report,
         "cjk_fallback": cjk_fallback_report,
         "package": pack_report,
+        "preview": preview_report,
     }
     report_path = output_dir / "build-report.json"
     report_path.write_text(
@@ -503,6 +568,8 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     logger.info("Build complete: %s", out_zip_path)
     logger.info("Build report:   %s", report_path)
+    if preview_report.get("generated"):
+        logger.info("Preview image:  %s", preview_report["path"])
     return 0
 
 

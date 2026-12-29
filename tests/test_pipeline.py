@@ -29,6 +29,7 @@ sys.path.insert(0, str(REPO_ROOT / "scripts"))
 import build as build_cli
 import check_presets
 import font_ops
+import font_preview
 import mfga_pack
 
 
@@ -747,6 +748,105 @@ class TestDownloadAndWorkflow(unittest.TestCase):
         self.assertIn("uses: actions/checkout@v7", wf_text)
         self.assertIn("uses: actions/setup-python@v7", wf_text)
         self.assertIn("scripts/check_presets.py", wf_text)
+
+
+class TestFontPreview(unittest.TestCase):
+    def test_preview_static_weights_with_fallback_generates_valid_png(self) -> None:
+        from PIL import Image
+
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            static_fonts = {}
+            for w in font_ops.TARGET_WEIGHTS:
+                p = d / f"{w}.ttf"
+                _write_test_font(p, [0x4E00, 0x4E2D, 0x41, 0x61, 0x30], w)
+                static_fonts[w] = p
+            fb = d / "CustomCJK-Fallback.ttf"
+            _write_test_font(fb, [0x20000, 0x20001], 400)
+            out_png = d / "preview.png"
+
+            rep = font_preview.generate_preview_image(
+                out_png,
+                mode="static-weights",
+                module_name="MFGA Static Test",
+                inputs_summary={"cjk": "test", "latin": "follow-cjk", "digits": "follow-latin", "cjk_fallback": "l3"},
+                static_weight_fonts=static_fonts,
+                fallback_font=fb,
+            )
+            self.assertTrue(rep["generated"])
+            self.assertEqual(rep["fallback_sampled"], 2)
+            self.assertEqual(rep["fallback_total_codepoints"], 2)
+            raw = out_png.read_bytes()
+            self.assertTrue(raw.startswith(b"\x89PNG\r\n\x1a\n"))
+            with Image.open(out_png) as im:
+                self.assertEqual(im.width, 1440)
+                self.assertGreater(im.height, 600)
+                self.assertGreater(len(im.getcolors(maxcolors=256) or [1, 2]), 1)
+
+    def test_preview_variable_font_with_avar_and_layer_routing(self) -> None:
+        from PIL import Image
+
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            lat_vf = d / "CustomLatin-VF.ttf"
+            cjk_vf = d / "CustomCJK-VF.ttf"
+            _write_test_vf(lat_vf, [0x41, 0x30], wght_range=(100.0, 400.0, 900.0))
+            _write_test_vf(
+                cjk_vf,
+                [0x6C38],
+                wght_range=(150.0, 330.0, 700.0),
+                instances=TestTrueVariableFontMode._MISANS_INSTANCES,
+                with_stat=True,
+            )
+            with TTFont(str(cjk_vf)) as f:
+                remap = font_ops.normalize_vf_wght_axis(f)
+                self.assertTrue(remap["remapped"])
+                f.save(str(cjk_vf))
+
+            vf_layers = [
+                {"role": "latin", "filename": lat_vf.name, "path": lat_vf, "min_wght": 100.0, "max_wght": 900.0},
+                {"role": "cjk", "filename": cjk_vf.name, "path": cjk_vf, "min_wght": 100.0, "max_wght": 900.0},
+            ]
+            renderer = font_preview.LayeredFontRenderer(mode="variable-font", vf_layers=vf_layers)
+            runs = renderer.split_runs("永A0", 400)
+            self.assertEqual(runs, [(cjk_vf, "永"), (lat_vf, "A0")])
+
+            out_png = d / "preview_vf.png"
+            rep = font_preview.generate_preview_image(
+                out_png,
+                mode="variable-font",
+                module_name="MFGA VF Test",
+                inputs_summary={"cjk": "misans", "latin": "gsf", "digits": "follow-latin"},
+                vf_layers=vf_layers,
+            )
+            self.assertTrue(rep["generated"])
+            with Image.open(out_png) as im:
+                self.assertEqual(im.width, 1440)
+                self.assertGreater(im.height, 600)
+                self.assertGreater(len(im.getcolors(maxcolors=256) or [1, 2]), 1)
+
+    def test_extract_fallback_sample_chars_evenly_samples_cjk(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            fb = Path(td) / "fb.ttf"
+            cps = list(range(0x4E00, 0x4E00 + 60))
+            _write_test_font(fb, cps, 400)
+            sample, total = font_preview.extract_fallback_sample_chars(fb, max_chars=24)
+            chars = sample.split(" ")
+            self.assertEqual(total, 60)
+            self.assertEqual(len(chars), 24)
+            self.assertEqual(ord(chars[0]), 0x4E00)
+            self.assertEqual(ord(chars[-1]), 0x4E00 + 59)
+
+    def test_workflow_uploads_preview_separately_without_nesting_zip(self) -> None:
+        wf_text = (REPO_ROOT / ".github" / "workflows" / "build-mfga.yml").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("path: dist/*.zip", wf_text)
+        self.assertIn("name: preview.png", wf_text)
+        self.assertIn("path: dist/preview.png", wf_text)
+        self.assertGreaterEqual(wf_text.count("archive: false"), 2)
+        self.assertIn("dist/preview.png", wf_text)
+        self.assertIn("![Font Preview]", wf_text)
 
 
 class TestTrueVariableFontMode(unittest.TestCase):
