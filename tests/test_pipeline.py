@@ -20,6 +20,7 @@ from fontTools.ttLib import TTFont
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "scripts"))
 
+import build as build_cli
 import font_ops
 import mfga_pack
 
@@ -169,6 +170,16 @@ class TestDownloadAndWorkflow(unittest.TestCase):
         self.assertIn("path: dist/*.zip", wf_text)
         self.assertIn("archive: false", wf_text)
         self.assertNotIn("mfga-custom-module-", wf_text)
+
+    def test_output_zip_name_omits_mfga_version_suffix(self) -> None:
+        self.assertEqual(
+            build_cli.build_output_zip_name("MFGA MiSans"),
+            "MFGA-MiSans.zip",
+        )
+        self.assertEqual(
+            build_cli.build_output_zip_name("MFGA MiSans L3 + Google Sans Flex"),
+            "MFGA-MiSans-L3-Google-Sans-Flex.zip",
+        )
 
 
 class TestCjkFallback(unittest.TestCase):

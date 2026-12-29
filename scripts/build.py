@@ -37,6 +37,11 @@ def load_presets(presets_file: Path) -> Dict[str, dict]:
     return json.loads(presets_file.read_text(encoding="utf-8"))
 
 
+def build_output_zip_name(module_name: str) -> str:
+    """Build output zip filename from module_name without appending MFGA version suffix."""
+    return f"{slugify_name(module_name)}.zip"
+
+
 def resolve_font_source_path(
     role: str,
     spec: str,
@@ -249,8 +254,8 @@ def main(argv: Optional[list[str]] = None) -> int:
             fallback_font_path = None
 
     # 3. Fetch MFGA base zip and package
-    mfga_zip, mfga_ver = fetch_or_locate_mfga_zip(args.mfga_source, work_dir / "mfga_dl")
-    out_zip_name = f"{slugify_name(args.module_name)}-{slugify_name(mfga_ver)}.zip"
+    mfga_zip, _ = fetch_or_locate_mfga_zip(args.mfga_source, work_dir / "mfga_dl")
+    out_zip_name = build_output_zip_name(args.module_name)
     out_zip_path = output_dir / out_zip_name
 
     pack_report = inject_fonts_and_pack(
