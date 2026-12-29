@@ -39,9 +39,9 @@ on:
         default: true
         type: boolean
       prefer_vf:
-        description: "同时存在静态字重与可变字体时，优先使用可变字体实例化"
+        description: "优先使用可变字体（所选字体均为 VF 时直接输出真可变字体模块并改写 fonts.xml，体积更小且支持无极调字重）"
         required: false
-        default: false
+        default: true
         type: boolean
       digits_include_punct:
         description: "独立数字字体是否同时接管 + - , . / : % 等数字标点"
@@ -99,7 +99,7 @@ jobs:
             args+=(--keep-pua)
           fi
           if [ "$PREFER_VF" = "true" ]; then
-            args+=(--prefer-vf)
+            args+=(--prefer-vf --output-vf)
           fi
           if [ "$DIGITS_INCLUDE_PUNCT" = "true" ]; then
             args+=(--digits-include-punct)

@@ -17,7 +17,11 @@ import requests
 
 from fontTools.fontBuilder import FontBuilder
 from fontTools.pens.ttGlyphPen import TTGlyphPen
-from fontTools.ttLib import TTFont
+from fontTools.ttLib import TTFont, newTable
+from fontTools.ttLib.tables import otTables
+from fontTools.ttLib.tables._f_v_a_r import Axis, NamedInstance
+from fontTools.ttLib.tables.TupleVariation import TupleVariation
+from fontTools.varLib.instancer import instantiateVariableFont
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "scripts"))
@@ -58,6 +62,118 @@ def _write_test_font(path: Path, codepoints: list[int], weight: int = 400) -> No
     )
     builder.setupPost()
     builder.save(str(path))
+
+
+def _write_test_vf(
+    path: Path,
+    codepoints: list[int],
+    wght_range: tuple[float, float, float] = (100.0, 400.0, 900.0),
+    instances: list[tuple[str, float]] | None = None,
+    extra_axes: list[tuple[str, float, float, float]] | None = None,
+    with_stat: bool = False,
+) -> None:
+    """Write a minimal valid variable TrueType font with movable gvar deltas on wght."""
+    glyph_names = [".notdef"] + [f"uni{cp:04X}" for cp in codepoints]
+    builder = FontBuilder(1000, isTTF=True)
+    builder.setupGlyphOrder(glyph_names)
+    builder.setupCharacterMap({cp: f"uni{cp:04X}" for cp in codepoints})
+    glyphs = {}
+    for name in glyph_names:
+        pen = TTGlyphPen(None)
+        if name != ".notdef":
+            pen.moveTo((100, 0))
+            pen.lineTo((100, 500))
+            pen.lineTo((500, 500))
+            pen.lineTo((500, 0))
+            pen.closePath()
+        glyphs[name] = pen.glyph()
+    builder.setupGlyf(glyphs)
+    builder.setupHorizontalMetrics({name: (600, 0) for name in glyph_names})
+    builder.setupHorizontalHeader(ascent=800, descent=-200)
+    builder.setupNameTable({"familyName": "MFGATestVF", "styleName": "Regular"})
+    builder.setupOS2(
+        sTypoAscender=800,
+        sTypoDescender=-200,
+        sxHeight=500,
+        sCapHeight=700,
+        usWinAscent=800,
+        usWinDescent=200,
+        usWeightClass=400,
+    )
+    builder.setupPost()
+    font = builder.font
+
+    fvar = newTable("fvar")
+    w_axis = Axis()
+    w_axis.axisTag = "wght"
+    w_axis.minValue, w_axis.defaultValue, w_axis.maxValue = (float(x) for x in wght_range)
+    w_axis.flags = 0
+    w_axis.axisNameID = font["name"].addName("Weight")
+    fvar.axes = [w_axis]
+    extra_defaults: dict[str, float] = {}
+    for tag, mn, df, mx in extra_axes or []:
+        ax = Axis()
+        ax.axisTag = tag
+        ax.minValue, ax.defaultValue, ax.maxValue = float(mn), float(df), float(mx)
+        ax.flags = 0
+        ax.axisNameID = font["name"].addName(tag)
+        fvar.axes.append(ax)
+        extra_defaults[tag] = float(df)
+
+    fvar.instances = []
+    name_id_map: dict[str, int] = {}
+    for label, val in instances or []:
+        nid = font["name"].addName(label)
+        name_id_map[label] = nid
+        ni = NamedInstance()
+        ni.subfamilyNameID = nid
+        ni.coordinates = {"wght": float(val), **extra_defaults}
+        fvar.instances.append(ni)
+    font["fvar"] = fvar
+
+    gvar = newTable("gvar")
+    gvar.version = 1
+    gvar.reserved = 0
+    gvar.variations = {}
+    for name in glyph_names:
+        if name == ".notdef":
+            continue
+        gvar.variations[name] = [
+            TupleVariation({"wght": (-1.0, -1.0, 0.0)}, [(-80, 0)] * 4 + [(0, 0)] * 4),
+            TupleVariation({"wght": (0.0, 1.0, 1.0)}, [(80, 0)] * 4 + [(0, 0)] * 4),
+        ]
+    font["gvar"] = gvar
+
+    if with_stat and instances:
+        stat = newTable("STAT")
+        st = otTables.STAT()
+        st.Version = 0x00010002
+        st.DesignAxisRecordSize = 8
+        axis_rec = otTables.AxisRecord()
+        axis_rec.AxisTag = "wght"
+        axis_rec.AxisNameID = w_axis.axisNameID
+        axis_rec.AxisOrdering = 0
+        st.DesignAxisRecord = otTables.AxisRecordArray()
+        st.DesignAxisRecord.Axis = [axis_rec]
+        st.DesignAxisCount = 1
+        st.ElidedFallbackNameID = 2
+        av_list = []
+        for label, val in instances:
+            av = otTables.AxisValue()
+            av.Format = 1
+            av.AxisIndex = 0
+            av.Flags = 0
+            av.ValueNameID = name_id_map[label]
+            av.Value = float(val)
+            av_list.append(av)
+        ava = otTables.AxisValueArray()
+        ava.AxisValue = av_list
+        st.AxisValueArray = ava
+        st.AxisValueCount = len(av_list)
+        stat.table = st
+        font["STAT"] = stat
+
+    font.save(str(path))
 
 
 class TestWeightMapping(unittest.TestCase):
@@ -283,6 +399,231 @@ class TestDownloadAndWorkflow(unittest.TestCase):
             self.assertEqual(mock_get.call_count, 3)
             self.assertFalse(dest.exists())
             self.assertFalse(dest.with_name(f"{dest.name}.part").exists())
+
+    def test_workflow_prefer_vf_default_true_and_passes_output_vf(self) -> None:
+        wf_text = (REPO_ROOT / ".github" / "workflows" / "build-mfga.yml").read_text(
+            encoding="utf-8"
+        )
+        # Check prefer_vf block defaults to true
+        idx = wf_text.index("prefer_vf:")
+        block = wf_text[idx : idx + 250]
+        self.assertIn("default: true", block)
+        self.assertIn("--output-vf", wf_text)
+
+
+class TestTrueVariableFontMode(unittest.TestCase):
+    _MISANS_INSTANCES = [
+        ("Thin", 150.0),
+        ("ExtraLight", 200.0),
+        ("Light", 250.0),
+        ("Normal", 305.0),
+        ("Regular", 330.0),
+        ("Medium", 380.0),
+        ("Demibold", 450.0),
+        ("Semibold", 520.0),
+        ("Bold", 630.0),
+        ("Heavy", 700.0),
+    ]
+
+    def test_normalize_nonstandard_vf_wght_axis_via_avar(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / "MiSansVF-test.ttf"
+            dst = Path(td) / "MiSansVF-remapped.ttf"
+            _write_test_vf(
+                src,
+                [0x4E2D],
+                wght_range=(150.0, 330.0, 700.0),
+                instances=self._MISANS_INSTANCES,
+                with_stat=True,
+            )
+            with TTFont(str(src)) as f:
+                meta = font_ops.normalize_vf_wght_axis(f)
+                self.assertTrue(meta["remapped"])
+                w_axis = [a for a in f["fvar"].axes if a.axisTag == "wght"][0]
+                self.assertEqual((w_axis.minValue, w_axis.defaultValue, w_axis.maxValue), (100.0, 400.0, 900.0))
+                seg = f["avar"].segments["wght"]
+                self.assertEqual(seg[-1.0], -1.0)
+                self.assertEqual(seg[0.0], 0.0)
+                self.assertEqual(seg[1.0], 1.0)
+                stat_vals = {
+                    f["name"].getDebugName(av.ValueNameID): av.Value
+                    for av in f["STAT"].table.AxisValueArray.AxisValue
+                }
+                self.assertEqual(stat_vals["Regular"], 400.0)
+                self.assertEqual(stat_vals["Bold"], 700.0)
+                self.assertEqual(stat_vals["Heavy"], 900.0)
+                f.save(str(dst))
+
+            with TTFont(str(src)) as f_orig, TTFont(str(dst)) as f_new:
+                g_name = f_orig.getBestCmap()[0x4E2D]
+                for css_w, orig_w in [(400.0, 330.0), (700.0, 630.0)]:
+                    i_orig = instantiateVariableFont(f_orig, {"wght": orig_w}, inplace=False)
+                    i_new = instantiateVariableFont(f_new, {"wght": css_w}, inplace=False)
+                    c1 = list(i_orig["glyf"][g_name].getCoordinates(i_orig["glyf"])[0])
+                    c2 = list(i_new["glyf"][g_name].getCoordinates(i_new["glyf"])[0])
+                    max_diff = max(max(abs(a[0] - b[0]), abs(a[1] - b[1])) for a, b in zip(c1, c2))
+                    self.assertEqual(max_diff, 0)
+
+    def test_standard_vf_wght_axis_left_unchanged(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / "Std-VF.ttf"
+            _write_test_vf(
+                src,
+                [0x41],
+                wght_range=(100.0, 400.0, 900.0),
+                instances=[("Thin", 100.0), ("Regular", 400.0), ("Bold", 700.0), ("Heavy", 900.0)],
+            )
+            with TTFont(str(src)) as f:
+                meta = font_ops.normalize_vf_wght_axis(f)
+                self.assertFalse(meta["remapped"])
+                self.assertNotIn("avar", f)
+                w_axis = [a for a in f["fvar"].axes if a.axisTag == "wght"][0]
+                self.assertEqual((w_axis.minValue, w_axis.defaultValue, w_axis.maxValue), (100.0, 400.0, 900.0))
+
+    def test_build_vf_fonts_separates_cjk_latin_and_strips_pua(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            lat_p = d / "LatinFlex-VF.ttf"
+            cjk_p = d / "CJK-VF.ttf"
+            _write_test_vf(
+                lat_p,
+                [0x41, 0x30, 0xE001],
+                wght_range=(1.0, 400.0, 1000.0),
+                extra_axes=[("opsz", 8.0, 18.0, 144.0)],
+            )
+            _write_test_vf(
+                cjk_p,
+                [0x4E00, 0x41, 0x30, 0xE002],
+                wght_range=(150.0, 330.0, 700.0),
+                instances=self._MISANS_INSTANCES,
+            )
+            layers, _rep = font_ops.build_vf_fonts(
+                d / "out_vf",
+                cjk_vf=cjk_p,
+                latin_vf=lat_p,
+                digits_vf=lat_p,
+                strip_pua=True,
+            )
+            self.assertEqual([l["filename"] for l in layers], ["CustomLatin-VF.ttf", "CustomCJK-VF.ttf"])
+            with TTFont(str(layers[0]["path"])) as lf:
+                self.assertEqual([a.axisTag for a in lf["fvar"].axes], ["wght"])
+                lcm = lf.getBestCmap()
+                self.assertIn(0x41, lcm)
+                self.assertIn(0x30, lcm)
+                self.assertNotIn(0xE001, lcm)
+            with TTFont(str(layers[1]["path"])) as cf:
+                w_axis = [a for a in cf["fvar"].axes if a.axisTag == "wght"][0]
+                self.assertEqual((w_axis.minValue, w_axis.defaultValue, w_axis.maxValue), (100.0, 400.0, 900.0))
+                self.assertIn("avar", cf)
+                ccm = cf.getBestCmap()
+                self.assertIn(0x4E00, ccm)
+                self.assertNotIn(0x41, ccm)
+                self.assertNotIn(0x30, ccm)
+                self.assertNotIn(0xE002, ccm)
+
+    def test_inject_vf_fonts_rewrites_fonts_xml_and_removes_static_weights(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            lat_p = d / "Latin-VF.ttf"
+            cjk_p = d / "CJK-VF.ttf"
+            fb_src = d / "L3.ttf"
+            _write_test_vf(lat_p, [0x41, 0x30], wght_range=(1.0, 400.0, 1000.0))
+            _write_test_vf(
+                cjk_p,
+                [0x4E00, 0x41, 0x30],
+                wght_range=(150.0, 330.0, 700.0),
+                instances=self._MISANS_INSTANCES,
+            )
+            _write_test_font(fb_src, [0x4E00, 0x41, 0x20000], 400)
+
+            out_vf = d / "out_vf"
+            layers, _ = font_ops.build_vf_fonts(out_vf, cjk_vf=cjk_p, latin_vf=lat_p, digits_vf=lat_p)
+            fb_out = out_vf / "MiSansL3-Fallback.ttf"
+            fb_rep = font_ops.build_cjk_fallback_font(
+                fb_src,
+                main_weight_fonts={400: layers[1]["path"]},
+                out_path=fb_out,
+                extra_covered_fonts=[layers[0]["path"]],
+            )
+            self.assertTrue(fb_rep["generated"])
+            self.assertEqual(fb_rep["missing_codepoints"], 1)
+            with TTFont(str(fb_out)) as fbf:
+                self.assertIn(0x20000, fbf.getBestCmap())
+                self.assertNotIn(0x41, fbf.getBestCmap())
+                self.assertNotIn(0x4E00, fbf.getBestCmap())
+
+            src = d / "mfga_src"
+            (src / "system" / "fonts").mkdir(parents=True)
+            for w in (200, 400, 700):
+                (src / "system" / "fonts" / f"{w}.ttf").write_bytes(b"static")
+            (src / "module.prop").write_text(
+                "id=MFGA\nname=Old Name\nversion=17.1\nupdateJson=https://example.com/u.json\n",
+                encoding="utf-8",
+            )
+            (src / "fonts.xml").write_text(
+                '<?xml version="1.0" encoding="utf-8"?>\n'
+                '<familyset version="23">\n'
+                "    <family>\n"
+                + "".join(f'        <font weight="{w}" style="normal">{w}.ttf</font>\n' for w in font_ops.TARGET_WEIGHTS)
+                + "    </family>\n"
+                '    <family name="serif">\n'
+                + "".join(f'        <font weight="{w}" style="normal">{w}.ttf</font>\n' for w in font_ops.TARGET_WEIGHTS)
+                + "    </family>\n"
+                '    <family lang="zh,zh-Hans,zh-Hant">\n'
+                '        <font weight="100" style="normal">200.ttf</font>\n'
+                '        <font weight="200" style="normal">200.ttf</font>\n'
+                '        <font weight="300" style="normal">300.ttf</font>\n'
+                '        <font weight="400" style="normal">400.ttf</font>\n'
+                '        <font weight="700" style="normal">700.ttf</font>\n'
+                "    </family>\n"
+                '    <family lang="zh-Hans">\n'
+                + "".join(f'        <font weight="{w}" style="normal">{w}.ttf</font>\n' for w in font_ops.TARGET_WEIGHTS)
+                + "    </family>\n"
+                "</familyset>\n",
+                encoding="utf-8",
+            )
+            mfga_zip = d / "mfga.zip"
+            with zipfile.ZipFile(mfga_zip, "w") as zf:
+                for fp in src.rglob("*"):
+                    if fp.is_file():
+                        zf.write(fp, fp.relative_to(src).as_posix())
+
+            out_zip = d / "out.zip"
+            pack = mfga_pack.inject_vf_fonts_and_pack(
+                mfga_zip=mfga_zip,
+                vf_layers=layers,
+                output_zip=out_zip,
+                work_dir=d / "work",
+                module_name="MFGA VF Test",
+                fallback_font=fb_out,
+                replace_cjk=True,
+            )
+            self.assertTrue(pack["fallback"]["inserted"])
+            with zipfile.ZipFile(out_zip) as zf:
+                names = set(zf.namelist())
+                self.assertIn("system/fonts/CustomLatin-VF.ttf", names)
+                self.assertIn("system/fonts/CustomCJK-VF.ttf", names)
+                self.assertIn("system/fonts/MiSansL3-Fallback.ttf", names)
+                self.assertNotIn("system/fonts/200.ttf", names)
+                self.assertNotIn("system/fonts/400.ttf", names)
+                self.assertNotIn("system/fonts/700.ttf", names)
+                xml_text = zf.read("fonts.xml").decode("utf-8")
+
+            self.assertNotRegex(xml_text, r"\b[1-9]00\.ttf\b")
+            root = ET.fromstring(xml_text)
+            fams = root.findall("family")
+            # Untitled Latin then untitled CJK, then serif, zh-multi, zh-Hans, fallback
+            self.assertEqual(fams[0].find("font").text.strip().splitlines()[0].strip(), "CustomLatin-VF.ttf")
+            self.assertEqual(fams[1].find("font").text.strip().splitlines()[0].strip(), "CustomCJK-VF.ttf")
+            axis_vals = [el.get("stylevalue") for el in fams[0].findall("font/axis[@tag='wght']")]
+            self.assertEqual(axis_vals, [str(w) for w in font_ops.TARGET_WEIGHTS])
+            serif_fam = [f for f in fams if f.get("name") == "serif"][0]
+            self.assertEqual(serif_fam.find("font").text.strip().splitlines()[0].strip(), "CustomCJK-VF.ttf")
+            zh_multi = [f for f in fams if f.get("lang") == "zh,zh-Hans,zh-Hant"][0]
+            self.assertEqual(zh_multi.find("font").text.strip().splitlines()[0].strip(), "CustomCJK-VF.ttf")
+            zh_hans = [f for f in fams if f.get("lang") == "zh-Hans"][0]
+            self.assertEqual(zh_hans.find("font").text.strip().splitlines()[0].strip(), "CustomCJK-VF.ttf")
+            self.assertEqual(fams[-1].find("font").text.strip(), "MiSansL3-Fallback.ttf")
 
 
 class TestCjkFallback(unittest.TestCase):

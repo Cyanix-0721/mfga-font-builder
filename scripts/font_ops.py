@@ -15,9 +15,10 @@ from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple
 from fontTools.merge import Merger, Options as MergeOptions
 from fontTools.subset import Options as SubsetOptions
 from fontTools.subset import Subsetter
-from fontTools.ttLib import TTFont
+from fontTools.ttLib import TTFont, newTable
 from fontTools.ttLib.scaleUpem import scale_upem
 from fontTools.varLib.instancer import instantiateVariableFont
+from fontTools.varLib.models import normalizeValue, piecewiseLinearMap
 
 logger = logging.getLogger("mfga.font_ops")
 logging.getLogger("fontTools.subset").setLevel(logging.WARNING)
@@ -71,6 +72,191 @@ WEIGHT_PATTERNS: Tuple[Tuple[re.Pattern[str], int], ...] = (
 )
 
 ITALIC_PATTERN = re.compile(r"(?:italic|oblique|slant)", re.I)
+
+NAMED_WEIGHT_TO_CSS: Dict[str, int] = {
+    "thin": 100,
+    "hairline": 100,
+    "extralight": 200,
+    "ultralight": 200,
+    "xlight": 200,
+    "light": 300,
+    "normal": 350,
+    "book": 350,
+    "regular": 400,
+    "roman": 400,
+    "medium": 500,
+    "demibold": 550,
+    "demi": 550,
+    "semibold": 600,
+    "bold": 700,
+    "extrabold": 800,
+    "ultrabold": 800,
+    "xbold": 800,
+    "heavy": 900,
+    "black": 900,
+}
+
+
+def _normalize_subfamily_name(name: str) -> str:
+    return re.sub(r"[\s_-]+", "", name.strip().lower())
+
+
+def _extract_named_wght_anchors(font: TTFont) -> Dict[int, float]:
+    """Extract strictly increasing {CSS_weight: VF_wght_coord} anchors from fvar instances."""
+    if "fvar" not in font or "name" not in font:
+        return {}
+    anchors: Dict[int, float] = {}
+    for inst in font["fvar"].instances:
+        raw_name = font["name"].getDebugName(inst.subfamilyNameID) or ""
+        if not raw_name or ITALIC_PATTERN.search(raw_name):
+            continue
+        css_w = NAMED_WEIGHT_TO_CSS.get(_normalize_subfamily_name(raw_name))
+        if css_w is None or "wght" not in inst.coordinates:
+            continue
+        if css_w not in anchors:
+            anchors[css_w] = float(inst.coordinates["wght"])
+    if len(anchors) < 2:
+        return {}
+    vals = [anchors[k] for k in sorted(anchors)]
+    if any(vals[i] >= vals[i + 1] for i in range(len(vals) - 1)):
+        return {}
+    return anchors
+
+
+def _interp_css_to_vf_wght(
+    css_w: float,
+    anchors: Dict[int, float],
+    min_w: float,
+    max_w: float,
+) -> float:
+    """Map CSS target weight (100..900) to a VF wght coordinate using named anchors."""
+    if not anchors:
+        return max(min_w, min(max_w, float(css_w)))
+    keys = sorted(anchors)
+    if css_w <= keys[0]:
+        return max(min_w, min(max_w, anchors[keys[0]]))
+    if css_w >= keys[-1]:
+        return max(min_w, min(max_w, anchors[keys[-1]]))
+    for i in range(len(keys) - 1):
+        k0, k1 = keys[i], keys[i + 1]
+        if k0 <= css_w <= k1:
+            t = (css_w - k0) / (k1 - k0)
+            v = anchors[k0] + t * (anchors[k1] - anchors[k0])
+            return max(min_w, min(max_w, v))
+    return max(min_w, min(max_w, float(css_w)))
+
+
+def normalize_vf_wght_axis(font: TTFont) -> Dict[str, object]:
+    """Remap a non-standard VF wght axis (e.g. MiSansVF 150..700) to CSS 100..900 via fvar+avar."""
+    if "fvar" not in font:
+        return {"remapped": False, "reason": "no-fvar"}
+    w_axes = [a for a in font["fvar"].axes if a.axisTag == "wght"]
+    if not w_axes:
+        return {"remapped": False, "reason": "no-wght-axis"}
+    w_axis = w_axes[0]
+    old_triple = (float(w_axis.minValue), float(w_axis.defaultValue), float(w_axis.maxValue))
+    anchors = _extract_named_wght_anchors(font)
+    needs_remap = (
+        len(anchors) >= 2
+        and 400 in anchors
+        and abs(anchors[400] - old_triple[1]) <= 1.0
+        and any(abs(css_w - old_w) > 10.0 for css_w, old_w in anchors.items())
+    )
+    if not needs_remap:
+        return {
+            "remapped": False,
+            "min": old_triple[0],
+            "default": old_triple[1],
+            "max": old_triple[2],
+        }
+
+    new_triple = (float(min(anchors)), 400.0, float(max(anchors)))
+    old_avar = font["avar"].segments.get("wght") if "avar" in font else None
+    seg: Dict[float, float] = {-1.0: -1.0, 0.0: 0.0, 1.0: 1.0}
+    for css_w, old_w in sorted(anchors.items()):
+        n_new = float(normalizeValue(css_w, new_triple))
+        n_old = float(normalizeValue(old_w, old_triple))
+        if old_avar:
+            n_old = float(piecewiseLinearMap(n_old, old_avar))
+        k = -1.0 if abs(n_new + 1.0) < 1e-6 else (1.0 if abs(n_new - 1.0) < 1e-6 else (0.0 if abs(n_new) < 1e-6 else round(n_new, 6)))
+        v = -1.0 if abs(n_old + 1.0) < 1e-6 else (1.0 if abs(n_old - 1.0) < 1e-6 else (0.0 if abs(n_old) < 1e-6 else round(n_old, 6)))
+        seg[k] = v
+
+    sorted_keys = sorted(seg.keys())
+    for i in range(len(sorted_keys) - 1):
+        if seg[sorted_keys[i]] > seg[sorted_keys[i + 1]]:
+            return {
+                "remapped": False,
+                "reason": "non-monotonic-avar",
+                "min": old_triple[0],
+                "default": old_triple[1],
+                "max": old_triple[2],
+            }
+
+    w_axis.minValue, w_axis.defaultValue, w_axis.maxValue = new_triple
+
+    if "name" in font:
+        for inst in font["fvar"].instances:
+            raw_name = font["name"].getDebugName(inst.subfamilyNameID) or ""
+            if not raw_name or ITALIC_PATTERN.search(raw_name):
+                continue
+            css_w = NAMED_WEIGHT_TO_CSS.get(_normalize_subfamily_name(raw_name))
+            if css_w is not None and "wght" in inst.coordinates:
+                inst.coordinates["wght"] = float(css_w)
+
+    if "STAT" in font and "name" in font:
+        st = font["STAT"].table
+        if (
+            getattr(st, "DesignAxisRecord", None)
+            and getattr(st, "AxisValueArray", None)
+            and getattr(st.AxisValueArray, "AxisValue", None)
+        ):
+            wght_indices = {
+                idx
+                for idx, rec in enumerate(st.DesignAxisRecord.Axis)
+                if rec.AxisTag == "wght"
+            }
+            for av in st.AxisValueArray.AxisValue:
+                if getattr(av, "AxisIndex", None) not in wght_indices:
+                    continue
+                raw_name = font["name"].getDebugName(av.ValueNameID) or ""
+                if not raw_name or ITALIC_PATTERN.search(raw_name):
+                    continue
+                css_w = NAMED_WEIGHT_TO_CSS.get(_normalize_subfamily_name(raw_name))
+                if css_w is None:
+                    continue
+                if av.Format in (1, 3):
+                    av.Value = float(css_w)
+                elif av.Format == 2:
+                    av.NominalValue = float(css_w)
+                    if av.RangeMinValue > av.NominalValue:
+                        av.RangeMinValue = av.NominalValue
+                    if av.RangeMaxValue < av.NominalValue:
+                        av.RangeMaxValue = av.NominalValue
+
+    if "avar" not in font:
+        avar = newTable("avar")
+        avar.segments = {}
+        font["avar"] = avar
+    font["avar"].segments["wght"] = seg
+
+    if "OS/2" in font:
+        font["OS/2"].usWeightClass = 400
+    if "DSIG" in font:
+        del font["DSIG"]
+
+    logger.info(
+        "Remapped VF wght axis %s -> %s using %d named anchors",
+        old_triple,
+        new_triple,
+        len(anchors),
+    )
+    return {
+        "remapped": True,
+        "old_bounds": list(old_triple),
+        "new_bounds": list(new_triple),
+        "anchors": {str(k): v for k, v in sorted(anchors.items())},
+    }
 
 
 def expand_ranges(ranges: Iterable[Tuple[int, int]]) -> Set[int]:
@@ -219,15 +405,25 @@ def instantiate_vf_weights(vf_path: Path, out_dir: Path) -> Dict[int, Path]:
             for axis in vf_probe["fvar"].axes
             if axis.axisTag != "wght"
         }
+        anchors = _extract_named_wght_anchors(vf_probe)
     if pin_axes:
         logger.info(
             "Pinning non-wght axes to defaults for static output: %s",
             {k: v for k, v in pin_axes.items()},
         )
+    use_anchors = (
+        len(anchors) >= 2
+        and any(abs(css_w - old_w) > 10.0 for css_w, old_w in anchors.items())
+    )
+    if use_anchors:
+        logger.info("Using named-instance wght anchor mapping: %s", anchors)
     mapping: Dict[int, Path] = {}
     instantiated_by_value: Dict[float, Path] = {}
     for target in TARGET_WEIGHTS:
-        clamped = max(min_w, min(max_w, float(target)))
+        if use_anchors:
+            clamped = round(_interp_css_to_vf_wght(float(target), anchors, min_w, max_w), 2)
+        else:
+            clamped = max(min_w, min(max_w, float(target)))
         if clamped in instantiated_by_value:
             # Axis range narrower than 100..900 (e.g. Google Sans wght 400..700):
             # targets clamped to the same value share one instantiation.
@@ -378,12 +574,188 @@ def _check_outline_compatibility(paths: Sequence[Path]) -> None:
         )
 
 
+def filter_font_cmap(
+    font: TTFont,
+    keep_codepoints: Optional[Set[int]] = None,
+    exclude_codepoints: Optional[Set[int]] = None,
+) -> int:
+    """Filter all cmap subtables in-place by keep/exclude codepoint sets."""
+    if "cmap" not in font:
+        raise ValueError("Font is missing cmap table.")
+    removed = 0
+    for table in font["cmap"].tables:
+        if not hasattr(table, "cmap") or not table.cmap:
+            continue
+        to_remove = [
+            cp
+            for cp in table.cmap
+            if (keep_codepoints is not None and cp not in keep_codepoints)
+            or (exclude_codepoints is not None and cp in exclude_codepoints)
+        ]
+        for cp in to_remove:
+            del table.cmap[cp]
+            removed += 1
+    if not (font.getBestCmap() or {}):
+        raise ValueError("Filtering cmap resulted in 0 mapped codepoints.")
+    return removed
+
+
+def find_variable_font(
+    role_name: str,
+    input_path: Path,
+    work_dir: Path,
+) -> Optional[Path]:
+    """Return the best upright variable font with a wght axis for a role, or None."""
+    files = collect_font_files(input_path, work_dir / f"extract_{role_name}")
+    vf_files = [
+        p for p in files if not ITALIC_PATTERN.search(p.stem) and is_variable_font(p)
+    ]
+    if not vf_files:
+        return None
+    return sorted(
+        vf_files, key=lambda p: (0 if p.suffix.lower() == ".ttf" else 1, len(p.name))
+    )[0]
+
+
+def prepare_single_vf(
+    src_path: Path,
+    dst_path: Path,
+    keep_codepoints: Optional[Set[int]] = None,
+    exclude_codepoints: Optional[Set[int]] = None,
+) -> Dict[str, object]:
+    """Pin non-wght axes, normalize wght to CSS 100..900 via avar, filter cmap, and save VF."""
+    with TTFont(str(src_path)) as vf:
+        pin_axes = {
+            axis.axisTag: float(axis.defaultValue)
+            for axis in vf["fvar"].axes
+            if axis.axisTag != "wght"
+        }
+        if pin_axes:
+            logger.info("Pinning non-wght axes in %s to defaults: %s", src_path.name, pin_axes)
+            font = instantiateVariableFont(vf, pin_axes, inplace=False)
+        else:
+            font = vf
+
+        remap_info = normalize_vf_wght_axis(font)
+        cmap_removed = 0
+        if keep_codepoints is not None or exclude_codepoints is not None:
+            cmap_removed = filter_font_cmap(
+                font,
+                keep_codepoints=keep_codepoints,
+                exclude_codepoints=exclude_codepoints,
+            )
+        if "DSIG" in font:
+            del font["DSIG"]
+
+        w_axis = [a for a in font["fvar"].axes if a.axisTag == "wght"][0]
+        min_w, max_w = float(w_axis.minValue), float(w_axis.maxValue)
+        cmap_remaining = len(font.getBestCmap() or {})
+
+        dst_path.parent.mkdir(parents=True, exist_ok=True)
+        font.save(str(dst_path))
+
+    return {
+        "output": dst_path.name,
+        "source": src_path.name,
+        "pinned_axes": pin_axes,
+        "wght_remap": remap_info,
+        "wght_bounds": [min_w, max_w],
+        "cmap_removed": cmap_removed,
+        "cmap_remaining": cmap_remaining,
+    }
+
+
+def build_vf_fonts(
+    out_dir: Path,
+    cjk_vf: Optional[Path],
+    latin_vf: Optional[Path],
+    digits_vf: Optional[Path],
+    strip_pua: bool = True,
+    digits_include_punct: bool = False,
+) -> Tuple[List[Dict[str, object]], Dict[str, object]]:
+    """Build true Variable Font layers (priority order: Digits -> Latin -> CJK)."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    digits_set = set(DIGITS_BASE_CODEPOINTS)
+    if digits_include_punct:
+        digits_set |= DIGITS_PUNCT_CODEPOINTS
+    latin_set = expand_ranges(LATIN_RANGES) - digits_set
+    pua_set = expand_ranges(PUA_RANGES) if strip_pua else set()
+
+    layers: List[Dict[str, object]] = []
+    layer_reports: List[Dict[str, object]] = []
+
+    distinct_sources = {p.resolve() for p in (cjk_vf, latin_vf, digits_vf) if p is not None}
+    if len(distinct_sources) == 1:
+        src = next(p for p in (cjk_vf, latin_vf, digits_vf) if p is not None)
+        if cjk_vf is not None:
+            role, fname = "cjk", "CustomMain-VF.ttf"
+            keep_cps, excl_cps = None, (pua_set or None)
+        elif latin_vf is not None:
+            role, fname = "latin", "CustomLatin-VF.ttf"
+            keep_cps, excl_cps = (latin_set | digits_set), (pua_set or None)
+        else:
+            role, fname = "digits", "CustomDigits-VF.ttf"
+            keep_cps, excl_cps = digits_set, (pua_set or None)
+        dst = out_dir / fname
+        meta = prepare_single_vf(src, dst, keep_codepoints=keep_cps, exclude_codepoints=excl_cps)
+        min_w, max_w = meta["wght_bounds"]
+        layers.append({"role": role, "filename": fname, "path": dst, "min_wght": min_w, "max_wght": max_w})
+        layer_reports.append({"role": role, **meta})
+    else:
+        if digits_vf is not None and (latin_vf is None or digits_vf.resolve() != latin_vf.resolve()) and (cjk_vf is None or digits_vf.resolve() != cjk_vf.resolve()):
+            fname = "CustomDigits-VF.ttf"
+            dst = out_dir / fname
+            meta = prepare_single_vf(
+                digits_vf, dst, keep_codepoints=digits_set, exclude_codepoints=(pua_set or None)
+            )
+            min_w, max_w = meta["wght_bounds"]
+            layers.append({"role": "digits", "filename": fname, "path": dst, "min_wght": min_w, "max_wght": max_w})
+            layer_reports.append({"role": "digits", **meta})
+
+        if latin_vf is not None and (cjk_vf is None or latin_vf.resolve() != cjk_vf.resolve()):
+            lat_keep = set(latin_set)
+            if digits_vf is None or digits_vf.resolve() == latin_vf.resolve():
+                lat_keep |= digits_set
+            fname = "CustomLatin-VF.ttf"
+            dst = out_dir / fname
+            meta = prepare_single_vf(
+                latin_vf, dst, keep_codepoints=lat_keep, exclude_codepoints=(pua_set or None)
+            )
+            min_w, max_w = meta["wght_bounds"]
+            layers.append({"role": "latin", "filename": fname, "path": dst, "min_wght": min_w, "max_wght": max_w})
+            layer_reports.append({"role": "latin", **meta})
+
+        if cjk_vf is not None:
+            cjk_excl = set(pua_set)
+            if latin_vf is not None and latin_vf.resolve() != cjk_vf.resolve():
+                cjk_excl |= latin_set
+            if digits_vf is not None and digits_vf.resolve() != cjk_vf.resolve():
+                cjk_excl |= digits_set
+            fname = "CustomCJK-VF.ttf"
+            dst = out_dir / fname
+            meta = prepare_single_vf(
+                cjk_vf, dst, keep_codepoints=None, exclude_codepoints=(cjk_excl or None)
+            )
+            min_w, max_w = meta["wght_bounds"]
+            layers.append({"role": "cjk", "filename": fname, "path": dst, "min_wght": min_w, "max_wght": max_w})
+            layer_reports.append({"role": "cjk", **meta})
+
+    return layers, {
+        "mode": "variable-font",
+        "strip_pua": strip_pua,
+        "digits_include_punct": digits_include_punct,
+        "layers": layer_reports,
+    }
+
+
 def build_cjk_fallback_font(
     fallback_path: Path,
     main_weight_fonts: Dict[int, Path],
     out_path: Path,
     strip_pua: bool = True,
     weight_class: int = 400,
+    extra_covered_fonts: Sequence[Path] = (),
 ) -> Dict[str, object]:
     """Build a standalone CJK fallback font containing only codepoints missing from the main weights.
 
@@ -398,6 +770,11 @@ def build_cjk_fallback_font(
         fallback_cmap = set((fb.getBestCmap() or {}).keys())
     fallback_cmap -= pua_set
 
+    extra_cmap: Set[int] = set()
+    for extra_path in extra_covered_fonts:
+        with TTFont(str(extra_path), lazy=True) as ef:
+            extra_cmap |= set((ef.getBestCmap() or {}).keys())
+
     per_weight_missing: Dict[str, int] = {}
     union_missing: Set[int] = set()
     for w in TARGET_WEIGHTS:
@@ -405,7 +782,7 @@ def build_cjk_fallback_font(
         if main_path is None:
             continue
         with TTFont(str(main_path), lazy=True) as main_font:
-            main_cmap = set((main_font.getBestCmap() or {}).keys())
+            main_cmap = set((main_font.getBestCmap() or {}).keys()) | extra_cmap
         missing = fallback_cmap - main_cmap
         per_weight_missing[str(w)] = len(missing)
         union_missing |= missing

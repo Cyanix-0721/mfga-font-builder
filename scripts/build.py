@@ -16,11 +16,19 @@ REPO_ROOT = SCRIPT_DIR.parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-from font_ops import TARGET_WEIGHTS, build_cjk_fallback_font, build_weight_fonts, resolve_role_weights
+from font_ops import (
+    TARGET_WEIGHTS,
+    build_cjk_fallback_font,
+    build_vf_fonts,
+    build_weight_fonts,
+    find_variable_font,
+    resolve_role_weights,
+)
 from mfga_pack import (
     download_file,
     fetch_or_locate_mfga_zip,
     inject_fonts_and_pack,
+    inject_vf_fonts_and_pack,
     slugify_name,
 )
 
@@ -128,6 +136,11 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         help="Prefer instantiating a Variable Font when both static and VF files exist.",
     )
     parser.add_argument(
+        "--output-vf",
+        action="store_true",
+        help="Output true Variable Font(s) and rewrite fonts.xml when all active sources provide wght VFs.",
+    )
+    parser.add_argument(
         "--keep-pua",
         action="store_true",
         help="Do not strip Private Use Area (PUA) codepoints from main fonts (default strips PUA).",
@@ -172,103 +185,230 @@ def main(argv: Optional[list[str]] = None) -> int:
     output_dir = Path(args.output_dir).resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    # 1. Resolve CJK / Latin / Digits font weights
-    cjk_weights = None
-    latin_weights = None
-    digits_weights = None
+    # 1. Resolve CJK / Latin / Digits source paths
     role_reports: Dict[str, object] = {}
-
-    cjk_path, cjk_vf = resolve_font_source_path("cjk", args.cjk, presets, work_dir)
-    if cjk_path is not None:
-        cjk_weights, role_reports["cjk"] = resolve_role_weights(
-            "cjk", cjk_path, work_dir, prefer_vf=args.prefer_vf or cjk_vf
-        )
-    else:
-        role_reports["cjk"] = {"mode": "keep-upstream"}
+    cjk_path, cjk_vf_hint = resolve_font_source_path("cjk", args.cjk, presets, work_dir)
 
     latin_spec = args.latin.strip().lower()
     if latin_spec == "follow-cjk":
-        latin_weights = cjk_weights
-        role_reports["latin"] = {"mode": "follow-cjk"}
+        lat_path, lat_vf_hint = cjk_path, cjk_vf_hint
+        lat_follow = "follow-cjk"
     else:
-        lat_path, lat_vf = resolve_font_source_path("latin", args.latin, presets, work_dir)
-        if lat_path is not None:
+        lat_path, lat_vf_hint = resolve_font_source_path("latin", args.latin, presets, work_dir)
+        lat_follow = None
+
+    digits_spec = args.digits.strip().lower()
+    if digits_spec == "follow-latin":
+        dig_path, dig_vf_hint = lat_path, lat_vf_hint
+        dig_follow = "follow-latin"
+    elif digits_spec == "follow-cjk":
+        dig_path, dig_vf_hint = cjk_path, cjk_vf_hint
+        dig_follow = "follow-cjk"
+    else:
+        dig_path, dig_vf_hint = resolve_font_source_path("digits", args.digits, presets, work_dir)
+        dig_follow = None
+
+    if not any((cjk_path, lat_path, dig_path)):
+        raise ValueError("At least one of --cjk, --latin, or --digits must specify a font source.")
+
+    built_fonts_dir = work_dir / "built_fonts"
+    cjk_fallback_report: Dict[str, object] = {}
+    fallback_font_path: Optional[Path] = None
+
+    # 2. Try true Variable Font output mode if requested
+    use_output_vf = False
+    vf_layers = []
+    cjk_vf_file = None
+    lat_vf_file = None
+    dig_vf_file = None
+    if args.output_vf:
+        cjk_vf_file = find_variable_font("cjk", cjk_path, work_dir) if cjk_path is not None else None
+        if lat_follow == "follow-cjk":
+            lat_vf_file = cjk_vf_file
+        elif lat_path is not None:
+            lat_vf_file = find_variable_font("latin", lat_path, work_dir)
+        if dig_follow == "follow-latin":
+            dig_vf_file = lat_vf_file
+        elif dig_follow == "follow-cjk":
+            dig_vf_file = cjk_vf_file
+        elif dig_path is not None:
+            dig_vf_file = find_variable_font("digits", dig_path, work_dir)
+
+        active_ok = (
+            (cjk_path is None or cjk_vf_file is not None)
+            and (lat_path is None or lat_vf_file is not None)
+            and (dig_path is None or dig_vf_file is not None)
+        )
+        if active_ok:
+            use_output_vf = True
+        else:
+            logger.warning(
+                "--output-vf requested, but not all active sources provide a wght Variable Font; "
+                "falling back to static 100..900.ttf output."
+            )
+
+    if use_output_vf:
+        build_mode = "variable-font"
+        role_reports["cjk"] = (
+            {"mode": "variable-font", "source_file": cjk_vf_file.name}
+            if cjk_vf_file is not None
+            else {"mode": "keep-upstream"}
+        )
+        role_reports["latin"] = (
+            {"mode": lat_follow}
+            if lat_follow
+            else (
+                {"mode": "variable-font", "source_file": lat_vf_file.name}
+                if lat_vf_file is not None
+                else {"mode": "keep-upstream"}
+            )
+        )
+        role_reports["digits"] = (
+            {"mode": dig_follow}
+            if dig_follow
+            else (
+                {"mode": "variable-font", "source_file": dig_vf_file.name}
+                if dig_vf_file is not None
+                else {"mode": "keep-upstream"}
+            )
+        )
+        vf_layers, font_report = build_vf_fonts(
+            out_dir=built_fonts_dir,
+            cjk_vf=cjk_vf_file,
+            latin_vf=lat_vf_file,
+            digits_vf=dig_vf_file,
+            strip_pua=not args.keep_pua,
+            digits_include_punct=args.digits_include_punct,
+        )
+
+        if args.cjk_fallback and args.cjk_fallback.strip().lower() not in {"", "keep", "none"}:
+            fb_input, fb_vf = resolve_font_source_path(
+                "cjk-fallback", args.cjk_fallback, presets, work_dir
+            )
+            if fb_input is None:
+                raise ValueError(f"Invalid --cjk-fallback source: {args.cjk_fallback}")
+            fb_weights, fb_meta = resolve_role_weights(
+                "cjk-fallback", fb_input, work_dir, prefer_vf=fb_vf
+            )
+            fallback_font_path = built_fonts_dir / "MiSansL3-Fallback.ttf"
+            primary_vf_layer = next(
+                (layer for layer in vf_layers if layer.get("role") == "cjk"),
+                vf_layers[0],
+            )
+            extra_paths = [
+                Path(layer["path"])
+                for layer in vf_layers
+                if Path(layer["path"]) != Path(primary_vf_layer["path"])
+            ]
+            cjk_fallback_report = build_cjk_fallback_font(
+                fallback_path=fb_weights[400],
+                main_weight_fonts={400: Path(primary_vf_layer["path"])},
+                out_path=fallback_font_path,
+                strip_pua=not args.keep_pua,
+                extra_covered_fonts=extra_paths,
+            )
+            cjk_fallback_report["resolved_mode"] = fb_meta.get("mode")
+            if not cjk_fallback_report.get("generated"):
+                fallback_font_path = None
+
+        mfga_zip, _ = fetch_or_locate_mfga_zip(args.mfga_source, work_dir / "mfga_dl")
+        out_zip_name = build_output_zip_name(args.module_name)
+        out_zip_path = output_dir / out_zip_name
+        pack_report = inject_vf_fonts_and_pack(
+            mfga_zip=mfga_zip,
+            vf_layers=vf_layers,
+            output_zip=out_zip_path,
+            work_dir=work_dir,
+            module_name=args.module_name,
+            keep_update_json=args.keep_update_json,
+            fallback_font=fallback_font_path,
+            replace_cjk=cjk_vf_file is not None,
+        )
+    else:
+        build_mode = "static-weights"
+        cjk_weights = None
+        latin_weights = None
+        digits_weights = None
+
+        if cjk_path is not None:
+            cjk_weights, role_reports["cjk"] = resolve_role_weights(
+                "cjk", cjk_path, work_dir, prefer_vf=args.prefer_vf or cjk_vf_hint
+            )
+        else:
+            role_reports["cjk"] = {"mode": "keep-upstream"}
+
+        if lat_follow == "follow-cjk":
+            latin_weights = cjk_weights
+            role_reports["latin"] = {"mode": "follow-cjk"}
+        elif lat_path is not None:
             latin_weights, role_reports["latin"] = resolve_role_weights(
-                "latin", lat_path, work_dir, prefer_vf=args.prefer_vf or lat_vf
+                "latin", lat_path, work_dir, prefer_vf=args.prefer_vf or lat_vf_hint
             )
         else:
             role_reports["latin"] = {"mode": "keep-upstream"}
 
-    digits_spec = args.digits.strip().lower()
-    if digits_spec == "follow-latin":
-        digits_weights = latin_weights
-        role_reports["digits"] = {"mode": "follow-latin"}
-    elif digits_spec == "follow-cjk":
-        digits_weights = cjk_weights
-        role_reports["digits"] = {"mode": "follow-cjk"}
-    else:
-        dig_path, dig_vf = resolve_font_source_path("digits", args.digits, presets, work_dir)
-        if dig_path is not None:
+        if dig_follow == "follow-latin":
+            digits_weights = latin_weights
+            role_reports["digits"] = {"mode": "follow-latin"}
+        elif dig_follow == "follow-cjk":
+            digits_weights = cjk_weights
+            role_reports["digits"] = {"mode": "follow-cjk"}
+        elif dig_path is not None:
             digits_weights, role_reports["digits"] = resolve_role_weights(
-                "digits", dig_path, work_dir, prefer_vf=args.prefer_vf or dig_vf
+                "digits", dig_path, work_dir, prefer_vf=args.prefer_vf or dig_vf_hint
             )
         else:
             role_reports["digits"] = {"mode": "keep-upstream"}
 
-    if not any((cjk_weights, latin_weights, digits_weights)):
-        raise ValueError("At least one of --cjk, --latin, or --digits must specify a font source.")
-
-    # 2. Build 100.ttf..900.ttf
-    built_fonts_dir = work_dir / "built_fonts"
-    font_report = build_weight_fonts(
-        out_dir=built_fonts_dir,
-        work_dir=work_dir,
-        cjk_weights=cjk_weights,
-        latin_weights=latin_weights,
-        digits_weights=digits_weights,
-        strip_pua=not args.keep_pua,
-        digits_include_punct=args.digits_include_punct,
-    )
-
-    # 2b. Optional CJK fallback: only fills codepoints missing from the main weights.
-    cjk_fallback_report: Dict[str, object] = {}
-    fallback_font_path: Optional[Path] = None
-    if args.cjk_fallback and args.cjk_fallback.strip().lower() not in {"", "keep", "none"}:
-        fb_input, fb_vf = resolve_font_source_path(
-            "cjk-fallback", args.cjk_fallback, presets, work_dir
-        )
-        if fb_input is None:
-            raise ValueError(f"Invalid --cjk-fallback source: {args.cjk_fallback}")
-        fb_weights, fb_meta = resolve_role_weights(
-            "cjk-fallback", fb_input, work_dir, prefer_vf=fb_vf
-        )
-        fallback_font_path = built_fonts_dir / "MiSansL3-Fallback.ttf"
-        cjk_fallback_report = build_cjk_fallback_font(
-            fallback_path=fb_weights[400],
-            main_weight_fonts={w: built_fonts_dir / f"{w}.ttf" for w in TARGET_WEIGHTS},
-            out_path=fallback_font_path,
+        # 2. Build 100.ttf..900.ttf
+        font_report = build_weight_fonts(
+            out_dir=built_fonts_dir,
+            work_dir=work_dir,
+            cjk_weights=cjk_weights,
+            latin_weights=latin_weights,
+            digits_weights=digits_weights,
             strip_pua=not args.keep_pua,
+            digits_include_punct=args.digits_include_punct,
         )
-        cjk_fallback_report["resolved_mode"] = fb_meta.get("mode")
-        if not cjk_fallback_report.get("generated"):
-            fallback_font_path = None
 
-    # 3. Fetch MFGA base zip and package
-    mfga_zip, _ = fetch_or_locate_mfga_zip(args.mfga_source, work_dir / "mfga_dl")
-    out_zip_name = build_output_zip_name(args.module_name)
-    out_zip_path = output_dir / out_zip_name
+        # 2b. Optional CJK fallback: only fills codepoints missing from the main weights.
+        if args.cjk_fallback and args.cjk_fallback.strip().lower() not in {"", "keep", "none"}:
+            fb_input, fb_vf = resolve_font_source_path(
+                "cjk-fallback", args.cjk_fallback, presets, work_dir
+            )
+            if fb_input is None:
+                raise ValueError(f"Invalid --cjk-fallback source: {args.cjk_fallback}")
+            fb_weights, fb_meta = resolve_role_weights(
+                "cjk-fallback", fb_input, work_dir, prefer_vf=fb_vf
+            )
+            fallback_font_path = built_fonts_dir / "MiSansL3-Fallback.ttf"
+            cjk_fallback_report = build_cjk_fallback_font(
+                fallback_path=fb_weights[400],
+                main_weight_fonts={w: built_fonts_dir / f"{w}.ttf" for w in TARGET_WEIGHTS},
+                out_path=fallback_font_path,
+                strip_pua=not args.keep_pua,
+            )
+            cjk_fallback_report["resolved_mode"] = fb_meta.get("mode")
+            if not cjk_fallback_report.get("generated"):
+                fallback_font_path = None
 
-    pack_report = inject_fonts_and_pack(
-        mfga_zip=mfga_zip,
-        built_fonts_dir=built_fonts_dir,
-        output_zip=out_zip_path,
-        work_dir=work_dir,
-        module_name=args.module_name,
-        keep_update_json=args.keep_update_json,
-        fallback_font=fallback_font_path,
-    )
+        # 3. Fetch MFGA base zip and package
+        mfga_zip, _ = fetch_or_locate_mfga_zip(args.mfga_source, work_dir / "mfga_dl")
+        out_zip_name = build_output_zip_name(args.module_name)
+        out_zip_path = output_dir / out_zip_name
+
+        pack_report = inject_fonts_and_pack(
+            mfga_zip=mfga_zip,
+            built_fonts_dir=built_fonts_dir,
+            output_zip=out_zip_path,
+            work_dir=work_dir,
+            module_name=args.module_name,
+            keep_update_json=args.keep_update_json,
+            fallback_font=fallback_font_path,
+        )
 
     full_report = {
+        "mode": build_mode,
         "inputs": {
             "mfga_source": args.mfga_source,
             "cjk": args.cjk,
@@ -276,6 +416,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             "digits": args.digits,
             "cjk_fallback": args.cjk_fallback,
             "module_name": args.module_name,
+            "output_vf": args.output_vf,
         },
         "roles": role_reports,
         "font_build": font_report,

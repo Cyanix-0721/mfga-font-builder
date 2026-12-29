@@ -374,6 +374,205 @@ def inject_fonts_and_pack(
     }
 
 
+def _format_axis_value(val: float) -> str:
+    if abs(val - round(val)) < 1e-6:
+        return str(int(round(val)))
+    return f"{val:.2f}".rstrip("0").rstrip(".")
+
+
+def _render_vf_family_xml(
+    open_tag: str,
+    filename: str,
+    min_wght: float,
+    max_wght: float,
+    indent: str = "    ",
+) -> str:
+    lines = [f"{indent}{open_tag}"]
+    fn = xml_escape(filename)
+    for w in TARGET_WEIGHTS:
+        clamped = max(float(min_wght), min(float(max_wght), float(w)))
+        lines.append(f'{indent}    <font weight="{w}" style="normal">{fn}')
+        lines.append(f'{indent}        <axis tag="wght" stylevalue="{_format_axis_value(clamped)}" />')
+        lines.append(f"{indent}    </font>")
+    lines.append(f"{indent}</family>")
+    return "\n".join(lines)
+
+
+def patch_fonts_xml_for_vf(
+    module_root: Path,
+    vf_layers: List[Dict[str, object]],
+    replace_cjk: bool = True,
+) -> Dict[str, object]:
+    """Rewrite static 100..900.ttf <family> blocks in fonts.xml to mount true Variable Fonts."""
+    if not vf_layers:
+        raise ValueError("vf_layers must not be empty.")
+    xml_path = _find_fonts_xml(module_root)
+    text = xml_path.read_text(encoding="utf-8")
+    rel = str(xml_path.relative_to(module_root))
+
+    family_re = re.compile(r"(?P<indent>[ \t]*)(?P<open><family\b[^>]*>)(?P<body>[\s\S]*?)</family>")
+    font_re = re.compile(r"<font\b[^>]*>([^<]*)</font>")
+    static_name_re = re.compile(r"^[1-9]00\.ttf$")
+
+    cjk_layer = next((layer for layer in vf_layers if layer.get("role") == "cjk"), vf_layers[-1])
+    rewritten = 0
+    prepended = False
+
+    def _replace_block(match: re.Match[str]) -> str:
+        nonlocal rewritten, prepended
+        indent = match.group("indent")
+        open_tag = match.group("open")
+        body = match.group("body")
+        fonts = font_re.findall(body)
+        if not fonts or not all(static_name_re.match(f.strip()) for f in fonts):
+            return match.group(0)
+
+        is_tagged = bool(re.search(r'\b(?:name|lang)\s*=', open_tag))
+        if replace_cjk:
+            rewritten += 1
+            if not is_tagged:
+                return "\n".join(
+                    _render_vf_family_xml(
+                        "<family>",
+                        str(layer["filename"]),
+                        float(layer["min_wght"]),
+                        float(layer["max_wght"]),
+                        indent=indent,
+                    )
+                    for layer in vf_layers
+                )
+            return _render_vf_family_xml(
+                open_tag,
+                str(cjk_layer["filename"]),
+                float(cjk_layer["min_wght"]),
+                float(cjk_layer["max_wght"]),
+                indent=indent,
+            )
+
+        if not is_tagged and not prepended:
+            prepended = True
+            rewritten += 1
+            prefix = "\n".join(
+                _render_vf_family_xml(
+                    "<family>",
+                    str(layer["filename"]),
+                    float(layer["min_wght"]),
+                    float(layer["max_wght"]),
+                    indent=indent,
+                )
+                for layer in vf_layers
+            )
+            return prefix + "\n" + match.group(0)
+        return match.group(0)
+
+    new_text = family_re.sub(_replace_block, text)
+    if rewritten == 0:
+        raise ValueError(f"未在 {rel} 中找到可改写的 100.ttf–900.ttf <family> 块。")
+
+    xml_path.write_text(new_text, encoding="utf-8")
+    ET.parse(str(xml_path))
+    return {
+        "fonts_xml": rel,
+        "blocks_rewritten": rewritten,
+        "replace_cjk": replace_cjk,
+        "layers": [str(layer["filename"]) for layer in vf_layers],
+    }
+
+
+def inject_vf_fonts_and_pack(
+    mfga_zip: Path,
+    vf_layers: List[Dict[str, object]],
+    output_zip: Path,
+    work_dir: Path,
+    module_name: Optional[str] = None,
+    keep_update_json: bool = False,
+    fallback_font: Optional[Path] = None,
+    fallback_filename: str = "MiSansL3-Fallback.ttf",
+    replace_cjk: bool = True,
+) -> Dict[str, object]:
+    """Extract MFGA base zip, install true VF fonts, rewrite fonts.xml, remove static weights, and pack."""
+    extract_dir = work_dir / "mfga_unpacked"
+    if extract_dir.exists():
+        shutil.rmtree(extract_dir)
+    extract_dir.mkdir(parents=True, exist_ok=True)
+
+    with zipfile.ZipFile(mfga_zip, "r") as zf:
+        zf.extractall(extract_dir)
+
+    module_root = extract_dir
+    if not (module_root / "module.prop").is_file():
+        subdirs = [p for p in extract_dir.iterdir() if p.is_dir()]
+        if len(subdirs) == 1 and (subdirs[0] / "module.prop").is_file():
+            module_root = subdirs[0]
+
+    target_font_dir = find_primary_font_dir(module_root)
+    installed: List[str] = []
+    for layer in vf_layers:
+        src = Path(layer["path"])
+        fname = str(layer["filename"])
+        if not src.is_file():
+            raise FileNotFoundError(f"Missing generated VF font: {src}")
+        with TTFont(str(src), lazy=True) as f:
+            if "cmap" not in f or "head" not in f or "fvar" not in f:
+                raise ValueError(f"Invalid variable font tables in {src}")
+        dst = target_font_dir / fname
+        shutil.copy2(src, dst)
+        installed.append(str(dst.relative_to(module_root)))
+
+    removed_static: List[str] = []
+    if replace_cjk:
+        for w in TARGET_WEIGHTS:
+            static_p = target_font_dir / f"{w}.ttf"
+            if static_p.is_file():
+                removed_static.append(str(static_p.relative_to(module_root)))
+                static_p.unlink()
+
+    xml_vf_report = patch_fonts_xml_for_vf(module_root, vf_layers, replace_cjk=replace_cjk)
+
+    fallback_result: Optional[Dict[str, object]] = None
+    if fallback_font is not None:
+        fb_dst = target_font_dir / fallback_filename
+        shutil.copy2(fallback_font, fb_dst)
+        fallback_result = add_fallback_family_to_fonts_xml(module_root, fallback_filename)
+        fallback_result["file"] = str(fb_dst.relative_to(module_root))
+
+    prop_meta = patch_module_prop(
+        module_root,
+        module_name=module_name,
+        keep_update_json=keep_update_json,
+    )
+    xml_checked = validate_fonts_xml(module_root)
+
+    output_zip.parent.mkdir(parents=True, exist_ok=True)
+    if output_zip.exists():
+        output_zip.unlink()
+
+    with zipfile.ZipFile(output_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zout:
+        for file_path in sorted(module_root.rglob("*")):
+            if file_path.is_dir():
+                continue
+            rel = file_path.relative_to(module_root)
+            if "__MACOSX" in rel.parts or file_path.name == ".DS_Store":
+                continue
+            zout.write(file_path, arcname=rel.as_posix())
+
+    with zipfile.ZipFile(output_zip, "r") as zcheck:
+        names = set(zcheck.namelist())
+        if "module.prop" not in names:
+            raise RuntimeError("Packaged zip is missing top-level module.prop!")
+
+    return {
+        "output_zip": str(output_zip),
+        "target_font_dir": str(target_font_dir.relative_to(module_root)),
+        "installed_vf_files": installed,
+        "removed_static_files": removed_static,
+        "fonts_xml_vf_patch": xml_vf_report,
+        "fallback": fallback_result,
+        "xml_validated": xml_checked,
+        "module_prop": prop_meta,
+    }
+
+
 def slugify_name(name: str) -> str:
     slug = re.sub(r"[^A-Za-z0-9._-]+", "-", name).strip("-")
     return slug or "MFGA-Custom"

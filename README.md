@@ -139,7 +139,8 @@ uv run --with-requirements requirements.txt python scripts/build.py \
 | `--latin` | `follow-cjk` | `follow-cjk`、预设名、`local`、本地路径或直链 URL |
 | `--digits` | `follow-latin` | `follow-latin`、预设名、`local`、本地路径或直链 URL |
 | `--digits-include-punct` | `false` | 独立数字字体是否同时接管 `. , : % + -` 等数字常用符号 |
-| `--prefer-vf` | `false` | 当目录内同时存在静态字重和可变字体时，优先使用可变字体实例化 |
+| `--prefer-vf` | `false`（CI 默认 `true`） | 当目录内同时存在静态字重和可变字体时，优先使用可变字体（静态模式下按命名实例映射坐标） |
+| `--output-vf` | `false`（CI 随 `prefer_vf` 默认开启） | 所有启用字体源均提供 `wght` 可变字体时，直接输出真 VF 模块并改写 `fonts.xml`（体积更小且支持 Android 12+ 连续调字重；WebUI 符号上色仅作用于静态 `100.ttf`–`900.ttf`） |
 | `--keep-pua` | `false` | 保留主字体原有私用区（PUA）码位（默认自动清理） |
 | `--module-name` | `MFGA Custom Font` | 写入 `module.prop` 的模块显示名称 |
 | `--keep-update-json` | `false` | 保留 `module.prop` 中的 `updateJson`（默认移除，防止被上游在线更新覆盖） |
