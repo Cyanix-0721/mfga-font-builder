@@ -1380,6 +1380,189 @@ class TestCustomVfAxes(unittest.TestCase):
         )
 
 
+class TestMetricsAndScaling(unittest.TestCase):
+    def test_parse_metrics_adjust_and_validation(self) -> None:
+        self.assertEqual(font_ops.parse_metrics_adjust_spec(""), {})
+        self.assertEqual(
+            font_ops.parse_metrics_adjust_spec("latin_scale=0.95, digits_scale=auto; latin_y=-2%, digits_y_offset=3.5"),
+            {
+                "latin_scale": 0.95,
+                "digits_scale": "auto",
+                "latin_y_offset": -2.0,
+                "digits_y_offset": 3.5,
+            },
+        )
+        for bad in ("latin_scale=0.3", "latin_scale=2.5", "latin_y=30", "latin_y=-30%", "foo=1", "latin_scale"):
+            with self.assertRaises(ValueError, msg=bad):
+                font_ops.parse_metrics_adjust_spec(bad)
+
+    def test_layered_scale_via_upem_and_vertical_metrics_alignment(self) -> None:
+        from PIL import Image
+
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            cjk = d / "CJK-VF.ttf"
+            lat = d / "Latin-VF.ttf"
+            _write_test_vf(cjk, [0x4E00, 0x6C38, 0x41, 0x30])
+            _write_test_vf(lat, [0x41, 0x30])
+
+            # Give CJK taller vertical metrics and Latin UPM=2000 + a dummy MVAR table
+            with TTFont(str(cjk)) as cf:
+                cf["hhea"].ascent = 950
+                cf["hhea"].descent = -250
+                cf["hhea"].lineGap = 40
+                cf["OS/2"].sTypoAscender = 950
+                cf["OS/2"].sTypoDescender = -250
+                cf["OS/2"].sTypoLineGap = 40
+                cf["OS/2"].usWinAscent = 1000
+                cf["OS/2"].usWinDescent = 300
+                cf.save(str(cjk))
+
+            with TTFont(str(lat)) as lf:
+                from fontTools.ttLib.scaleUpem import scale_upem
+
+                scale_upem(lf, 2000)
+                lf["hhea"].ascent = 1400
+                lf["hhea"].descent = -400
+                lf["MVAR"] = newTable("MVAR")
+                lf["MVAR"].table = otTables.MVAR()
+                lf["MVAR"].table.Version = 0x00010000
+                lf["MVAR"].table.Reserved = 0
+                lf["MVAR"].table.ValueRecordSize = 8
+                lf["MVAR"].table.ValueRecordCount = 0
+                lf["MVAR"].table.VarStore = None
+                lf["MVAR"].table.ValueRecord = []
+                lf.save(str(lat))
+
+            cjk_spec, _ = font_ops.resolve_role_layer("cjk", cjk, d / "work")
+            lat_spec, _ = font_ops.resolve_role_layer("latin", lat, d / "work")
+            lat_spec = {**lat_spec, "scale": 0.9}
+
+            layers, _rep = font_ops.build_layered_fonts(
+                d / "out",
+                cjk_layer=cjk_spec,
+                latin_layer=lat_spec,
+                digits_layer=lat_spec,
+                align_metrics=True,
+            )
+            lat_out = Path(layers[0]["path"])
+            with TTFont(str(lat_out)) as lf_out:
+                self.assertEqual(lf_out["head"].unitsPerEm, round(2000 / 0.9))
+                self.assertNotIn("MVAR", lf_out)
+                upem = lf_out["head"].unitsPerEm
+                self.assertAlmostEqual(lf_out["hhea"].ascent / upem, 0.95, places=3)
+                self.assertAlmostEqual(lf_out["hhea"].descent / upem, -0.25, places=3)
+                self.assertAlmostEqual(lf_out["OS/2"].usWinAscent / upem, 1.0, places=3)
+                self.assertAlmostEqual(lf_out["OS/2"].usWinDescent / upem, 0.3, places=3)
+
+            preview_png = d / "preview_metrics.png"
+            prev = font_preview.generate_preview_image(
+                preview_png,
+                mode="variable-font",
+                module_name="MFGA Metrics Test",
+                inputs_summary={"cjk": "cjk", "latin": "lat", "digits": "follow-latin", "metrics": "latin=0.9"},
+                vf_layers=layers,
+            )
+            self.assertTrue(prev["generated"])
+            with Image.open(preview_png) as im:
+                self.assertEqual(im.width, 1440)
+
+    def test_auto_scale_matches_cjk_cap_height_and_clamps(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            cjk = d / "cjk.ttf"
+            lat = d / "lat.ttf"
+            extreme = d / "extreme.ttf"
+            _write_test_font(cjk, [0x4E00, 0x48], 400)
+            _write_test_font(lat, [0x48], 400)
+            _write_test_font(extreme, [0x48], 400)
+            with TTFont(str(cjk)) as f:
+                f["OS/2"].sCapHeight = 700
+                f.save(str(cjk))
+            with TTFont(str(lat)) as f:
+                f["OS/2"].sCapHeight = 770
+                f.save(str(lat))
+            with TTFont(str(extreme)) as f:
+                f["OS/2"].sCapHeight = 980
+                f.save(str(extreme))
+
+            self.assertAlmostEqual(font_ops.compute_auto_scale_factor(cjk, lat), 700 / 770, places=3)
+            self.assertEqual(font_ops.compute_auto_scale_factor(cjk, extreme), 0.85)
+
+    def test_vertical_y_offset_shifts_ttf_vf_and_cff_otf(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            vf_p = d / "Lat-VF.ttf"
+            vf_out = d / "Lat-VF-shifted.ttf"
+            _write_test_vf(vf_p, [0x41])
+            font_ops.prepare_single_vf(vf_p, vf_out, y_offset_pct=-5.0)
+            with TTFont(str(vf_p)) as f0, TTFont(str(vf_out)) as f1:
+                i0 = instantiateVariableFont(f0, {"wght": 400.0}, inplace=False)
+                i1 = instantiateVariableFont(f1, {"wght": 400.0}, inplace=False)
+                gn = i0.getBestCmap()[0x41]
+                y0 = [pt[1] for pt in i0["glyf"][gn].getCoordinates(i0["glyf"])[0]]
+                y1 = [pt[1] for pt in i1["glyf"][gn].getCoordinates(i1["glyf"])[0]]
+                self.assertEqual(max(b - a for a, b in zip(y0, y1)), -50)
+
+            otf_p = d / "Lat.otf"
+            _write_test_otf(otf_p, [0x41], 400)
+            with TTFont(str(otf_p)) as cf:
+                dy = font_ops.shift_font_vertical(cf, 4.0)
+                self.assertEqual(dy, 40)
+                shifted_p = d / "Lat-shifted.otf"
+                cf.save(str(shifted_p))
+            with TTFont(str(shifted_p)) as cf2:
+                from fontTools.pens.boundsPen import BoundsPen
+
+                bp = BoundsPen(cf2.getGlyphSet())
+                cf2.getGlyphSet()["uni0041"].draw(bp)
+                self.assertEqual((bp.bounds[1], bp.bounds[3]), (40, 540))
+
+    def test_static_merge_honors_scale_and_workflow_has_18_inputs(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            cjk = d / "cjk400.ttf"
+            lat = d / "lat400.ttf"
+            _write_test_font(cjk, [0x4E00, 0x41], 400)
+            _write_test_font(lat, [0x41, 0x30], 400)
+            weights_cjk = {w: cjk for w in font_ops.TARGET_WEIGHTS}
+            weights_lat = {w: lat for w in font_ops.TARGET_WEIGHTS}
+            font_ops.build_weight_fonts(
+                d / "built",
+                d / "work",
+                cjk_weights=weights_cjk,
+                latin_weights=weights_lat,
+                digits_weights=weights_lat,
+                max_workers=1,
+                latin_scale=0.9,
+                digits_scale=0.9,
+            )
+            with TTFont(str(d / "built" / "400.ttf")) as merged:
+                self.assertEqual(merged["head"].unitsPerEm, 1000)
+                g_lat = merged["glyf"][merged.getBestCmap()[0x41]]
+                self.assertEqual(g_lat.yMax, 450)
+                g_cjk = merged["glyf"][merged.getBestCmap()[0x4E00]]
+                self.assertEqual(g_cjk.yMax, 500)
+
+        wf_text = (REPO_ROOT / ".github" / "workflows" / "build-mfga.yml").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("align_metrics:", wf_text)
+        self.assertIn("metrics_adjust:", wf_text)
+        self.assertIn("--no-align-metrics", wf_text)
+        self.assertIn("--metrics-adjust", wf_text)
+        desc = build_cli.build_module_description(
+            build_mode="variable-font",
+            cjk_label="MiSans",
+            cjk_fallback_label=None,
+            latin_label="Google Sans Flex",
+            digits_label="Google Sans Flex",
+            mfga_version="1717180006",
+            metrics_summary="latin=0.95",
+        )
+        self.assertIn("Scale: latin=0.95", desc)
+
+
 class TestTrueVariableFontMode(unittest.TestCase):
     _MISANS_INSTANCES = [
         ("Thin", 150.0),

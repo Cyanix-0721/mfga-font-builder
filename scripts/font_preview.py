@@ -285,6 +285,9 @@ def _build_subtitle_lines(
     vf_axes = inputs_summary.get("vf_axes")
     if vf_axes and str(vf_axes).strip():
         parts.append(f"Axes: {vf_axes}")
+    metrics = inputs_summary.get("metrics")
+    if metrics and str(metrics).strip():
+        parts.append(f"Scale: {metrics}")
     if vf_layers:
         layer_labels: List[str] = []
         for layer in vf_layers:

@@ -119,6 +119,16 @@ on:
         required: false
         default: ""
         type: string
+      align_metrics:
+        description: "自动对齐英数层的垂直行高/度量到主中文字体（推荐勾选，避免混搭后行距跳变或裁字）"
+        required: false
+        default: true
+        type: boolean
+      metrics_adjust:
+        description: "英数视觉缩放与基线微调（选填，如 latin_scale=0.95、latin_scale=auto 或 latin_scale=0.95,digits_y=-2）"
+        required: false
+        default: ""
+        type: string
       strip_pua:
         description: "自动清理主字体 PUA 私用区码位（推荐勾选，避免覆盖 MFGA 图标）"
         required: false
@@ -169,6 +179,8 @@ jobs:
           STRIP_PUA: ${{ inputs.strip_pua }}
           PREFER_VF: ${{ inputs.prefer_vf }}
           VF_AXES: ${{ inputs.vf_axes }}
+          ALIGN_METRICS: ${{ inputs.align_metrics }}
+          METRICS_ADJUST: ${{ inputs.metrics_adjust }}
           DIGITS_INCLUDE_PUNCT: ${{ inputs.digits_include_punct }}
           CJK_FALLBACK_SOURCE: ${{ inputs.cjk_fallback_source }}
           CUSTOM_CJK_FALLBACK_URL: ${{ inputs.custom_cjk_fallback_url }}
@@ -198,6 +210,13 @@ jobs:
           VF_AXES_VAL="$(trim "$VF_AXES")"
           if [ -n "$VF_AXES_VAL" ]; then
             args+=(--vf-axes "$VF_AXES_VAL")
+          fi
+          if [ "$ALIGN_METRICS" = "false" ]; then
+            args+=(--no-align-metrics)
+          fi
+          METRICS_ADJUST_VAL="$(trim "$METRICS_ADJUST")"
+          if [ -n "$METRICS_ADJUST_VAL" ]; then
+            args+=(--metrics-adjust "$METRICS_ADJUST_VAL")
           fi
           if [ "$DIGITS_INCLUDE_PUNCT" = "true" ]; then
             args+=(--digits-include-punct)

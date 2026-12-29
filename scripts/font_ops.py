@@ -14,6 +14,10 @@ from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 from fontTools.merge import Merger, Options as MergeOptions
+from fontTools.misc.transform import Offset
+from fontTools.pens.boundsPen import BoundsPen
+from fontTools.pens.t2CharStringPen import T2CharStringPen
+from fontTools.pens.transformPen import TransformPen
 from fontTools.subset import Options as SubsetOptions
 from fontTools.subset import Subsetter
 from fontTools.ttLib import TTFont, newTable
@@ -711,6 +715,269 @@ def strip_pua_from_font(font: TTFont) -> int:
     return removed
 
 
+def parse_scale_value(raw: Optional[str]) -> Optional[object]:
+    """Parse a scale spec: empty -> None, 'auto' -> 'auto', or float in [0.5, 2.0]."""
+    if raw is None:
+        return None
+    clean = str(raw).strip().lower()
+    if not clean:
+        return None
+    if clean == "auto":
+        return "auto"
+    try:
+        val = float(clean)
+    except ValueError as exc:
+        raise ValueError(f"Invalid scale value {raw!r}; expected 'auto' or a number in [0.5, 2.0].") from exc
+    if not math.isfinite(val) or not (0.5 <= val <= 2.0):
+        raise ValueError(f"Scale value {val} out of allowed range [0.5, 2.0].")
+    return val
+
+
+def parse_y_offset_value(raw: Optional[str]) -> float:
+    """Parse a vertical baseline offset (% of em) in [-25, 25]; optional trailing '%'."""
+    if raw is None:
+        return 0.0
+    clean = str(raw).strip()
+    if not clean:
+        return 0.0
+    if clean.endswith("%"):
+        clean = clean[:-1].strip()
+    try:
+        val = float(clean)
+    except ValueError as exc:
+        raise ValueError(f"Invalid y-offset value {raw!r}; expected a percentage in [-25, 25].") from exc
+    if not math.isfinite(val) or not (-25.0 <= val <= 25.0):
+        raise ValueError(f"y-offset value {val}% out of allowed range [-25, 25].")
+    return val
+
+
+def parse_metrics_adjust_spec(spec: Optional[str]) -> Dict[str, object]:
+    """Parse compact metrics adjustments (e.g. 'latin_scale=0.95,digits_scale=1.02,latin_y=-2')."""
+    if not spec or not spec.strip():
+        return {}
+    key_map = {
+        "latin_scale": ("latin_scale", "scale"),
+        "digits_scale": ("digits_scale", "scale"),
+        "latin_y": ("latin_y_offset", "y"),
+        "latin_y_offset": ("latin_y_offset", "y"),
+        "digits_y": ("digits_y_offset", "y"),
+        "digits_y_offset": ("digits_y_offset", "y"),
+    }
+    parsed: Dict[str, object] = {}
+    for raw in re.split(r"[,;]+", spec):
+        token = raw.strip()
+        if not token:
+            continue
+        if "=" not in token:
+            raise ValueError(f"Invalid metrics_adjust token {token!r}; expected KEY=VALUE.")
+        k_raw, v_raw = token.split("=", 1)
+        k_norm = k_raw.strip().lower().replace("-", "_")
+        if k_norm not in key_map:
+            raise ValueError(
+                f"Unknown metrics_adjust key {k_raw!r}; expected one of {sorted(key_map.keys())}."
+            )
+        canon_key, kind = key_map[k_norm]
+        if kind == "scale":
+            val = parse_scale_value(v_raw)
+            if val is not None:
+                parsed[canon_key] = val
+        else:
+            parsed[canon_key] = parse_y_offset_value(v_raw)
+    return parsed
+
+
+def extract_vertical_metrics_ratios(font_path: Path) -> Dict[str, float]:
+    """Extract hhea and OS/2 vertical metric ratios relative to unitsPerEm."""
+    with TTFont(str(font_path), lazy=True) as font:
+        upem = float(font["head"].unitsPerEm)
+        if upem <= 0:
+            raise ValueError(f"Invalid unitsPerEm in {font_path}: {upem}")
+        ratios: Dict[str, float] = {}
+        if "hhea" in font:
+            hhea = font["hhea"]
+            ratios["hhea_ascent"] = float(hhea.ascent) / upem
+            ratios["hhea_descent"] = float(hhea.descent) / upem
+            ratios["hhea_lineGap"] = float(hhea.lineGap) / upem
+        if "OS/2" in font:
+            os2 = font["OS/2"]
+            ratios["os2_sTypoAscender"] = float(os2.sTypoAscender) / upem
+            ratios["os2_sTypoDescender"] = float(os2.sTypoDescender) / upem
+            ratios["os2_sTypoLineGap"] = float(os2.sTypoLineGap) / upem
+            ratios["os2_usWinAscent"] = float(os2.usWinAscent) / upem
+            ratios["os2_usWinDescent"] = float(os2.usWinDescent) / upem
+        return ratios
+
+
+def measure_cap_height_ratio(font_path: Path) -> Optional[float]:
+    """Measure CapHeight / UPM ratio via OS/2.sCapHeight or fallback 'H'/'A' outline bounds."""
+    with TTFont(str(font_path), lazy=True) as font:
+        upem = float(font["head"].unitsPerEm)
+        if upem <= 0:
+            return None
+        if "OS/2" in font:
+            cap = int(getattr(font["OS/2"], "sCapHeight", 0) or 0)
+            if cap > 0:
+                return float(cap) / upem
+
+    with TTFont(str(font_path)) as font:
+        upem = float(font["head"].unitsPerEm)
+        cmap = font.getBestCmap() or {}
+        glyph_set = font.getGlyphSet()
+        for cp in (0x48, 0x41):  # 'H', 'A'
+            gname = cmap.get(cp)
+            if not gname or gname not in glyph_set:
+                continue
+            bp = BoundsPen(glyph_set)
+            glyph_set[gname].draw(bp)
+            if bp.bounds is not None:
+                height = float(bp.bounds[3] - bp.bounds[1])
+                if height > 0:
+                    return height / upem
+    return None
+
+
+def compute_auto_scale_factor(
+    reference_cjk_path: Path,
+    target_font_path: Path,
+    min_scale: float = 0.85,
+    max_scale: float = 1.15,
+) -> Optional[float]:
+    """Compute gentle visual scale factor matching target cap height to reference CJK's cap height."""
+    ref_ratio = measure_cap_height_ratio(reference_cjk_path)
+    tgt_ratio = measure_cap_height_ratio(target_font_path)
+    if not ref_ratio or not tgt_ratio:
+        return None
+    raw = ref_ratio / tgt_ratio
+    clamped = max(min_scale, min(max_scale, raw))
+    return round(clamped, 4)
+
+
+def shift_font_vertical(font: TTFont, y_offset_pct: float) -> int:
+    """Vertically shift all glyph outlines by y_offset_pct (% of current em); returns dy in font units."""
+    upem = int(font["head"].unitsPerEm)
+    dy = int(round(upem * float(y_offset_pct) / 100.0))
+    if dy == 0:
+        return 0
+
+    if "glyf" in font:
+        glyf = font["glyf"]
+        glyph_order = font.getGlyphOrder()
+        for gname in glyph_order:
+            g = glyf[gname]
+            if not g.isComposite() and getattr(g, "numberOfContours", 0) > 0:
+                g.coordinates.translate((0, dy))
+                g.recalcBounds(glyf)
+        for gname in glyph_order:
+            g = glyf[gname]
+            if g.isComposite():
+                for comp in g.components:
+                    comp.y += dy
+                g.recalcBounds(glyf)
+        return dy
+
+    if "CFF " in font:
+        cff = font["CFF "].cff
+        top = cff.topDictIndex[0]
+        cs_dict = top.CharStrings
+        glyph_set = font.getGlyphSet()
+        hmtx = font["hmtx"]
+        default_private = getattr(top, "Private", None)
+        for gname in font.getGlyphOrder():
+            if gname == ".notdef" or gname not in cs_dict:
+                continue
+            orig_cs = cs_dict[gname]
+            private = getattr(orig_cs, "private", None) or default_private
+            adv_w = hmtx[gname][0] if gname in hmtx.metrics else 0
+            pen = T2CharStringPen(adv_w, None)
+            tpen = TransformPen(pen, Offset(0, dy))
+            glyph_set[gname].draw(tpen)
+            cs_dict[gname] = pen.getCharString(private=private, globalSubrs=cff.GlobalSubrs)
+        return dy
+
+    logger.warning("shift_font_vertical: unsupported outline format; skipped.")
+    return 0
+
+
+def apply_vertical_metrics_ratios(font: TTFont, ratios: Dict[str, float]) -> Dict[str, int]:
+    """Apply reference vertical metric ratios relative to current head.unitsPerEm and drop MVAR."""
+    upem = float(font["head"].unitsPerEm)
+    applied: Dict[str, int] = {}
+    if "hhea" in font:
+        hhea = font["hhea"]
+        if "hhea_ascent" in ratios:
+            hhea.ascent = int(round(ratios["hhea_ascent"] * upem))
+            applied["hhea_ascent"] = hhea.ascent
+        if "hhea_descent" in ratios:
+            hhea.descent = int(round(ratios["hhea_descent"] * upem))
+            applied["hhea_descent"] = hhea.descent
+        if "hhea_lineGap" in ratios:
+            hhea.lineGap = max(0, int(round(ratios["hhea_lineGap"] * upem)))
+            applied["hhea_lineGap"] = hhea.lineGap
+    if "OS/2" in font:
+        os2 = font["OS/2"]
+        if "os2_sTypoAscender" in ratios:
+            os2.sTypoAscender = int(round(ratios["os2_sTypoAscender"] * upem))
+            applied["os2_sTypoAscender"] = os2.sTypoAscender
+        if "os2_sTypoDescender" in ratios:
+            os2.sTypoDescender = int(round(ratios["os2_sTypoDescender"] * upem))
+            applied["os2_sTypoDescender"] = os2.sTypoDescender
+        if "os2_sTypoLineGap" in ratios:
+            os2.sTypoLineGap = max(0, int(round(ratios["os2_sTypoLineGap"] * upem)))
+            applied["os2_sTypoLineGap"] = os2.sTypoLineGap
+        if "os2_usWinAscent" in ratios:
+            os2.usWinAscent = max(0, int(round(ratios["os2_usWinAscent"] * upem)))
+            applied["os2_usWinAscent"] = os2.usWinAscent
+        if "os2_usWinDescent" in ratios:
+            os2.usWinDescent = max(0, int(round(ratios["os2_usWinDescent"] * upem)))
+            applied["os2_usWinDescent"] = os2.usWinDescent
+    if "MVAR" in font:
+        del font["MVAR"]
+    return applied
+
+
+def apply_font_metrics_adjustments(
+    font: TTFont,
+    *,
+    scale: float = 1.0,
+    y_offset_pct: float = 0.0,
+    align_metrics_ratios: Optional[Dict[str, float]] = None,
+    scale_via_upem: bool = True,
+) -> Dict[str, object]:
+    """Apply scale -> y-shift -> vertical-metrics alignment -> drop DSIG in exact order."""
+    scale_f = float(scale)
+    y_pct = float(y_offset_pct)
+    report: Dict[str, object] = {
+        "scale": scale_f,
+        "y_offset_pct": y_pct,
+        "scale_via_upem": scale_via_upem,
+        "aligned_vertical_metrics": False,
+    }
+    if abs(scale_f - 1.0) > 1e-6:
+        orig_upem = int(font["head"].unitsPerEm)
+        if scale_via_upem:
+            new_upem = max(16, min(16384, int(round(orig_upem / scale_f))))
+            font["head"].unitsPerEm = new_upem
+            report["orig_upem"] = orig_upem
+            report["new_upem"] = new_upem
+        else:
+            scaled_upem = max(16, min(16384, int(round(orig_upem * scale_f))))
+            scale_upem(font, scaled_upem)
+            font["head"].unitsPerEm = orig_upem
+            report["scaled_outline_upem"] = scaled_upem
+            report["upem"] = orig_upem
+
+    if abs(y_pct) > 1e-6:
+        report["y_shift_units"] = shift_font_vertical(font, y_pct)
+
+    if align_metrics_ratios:
+        report["vertical_metrics"] = apply_vertical_metrics_ratios(font, align_metrics_ratios)
+        report["aligned_vertical_metrics"] = True
+
+    if "DSIG" in font:
+        del font["DSIG"]
+    return report
+
+
 def subset_font_to_codepoints(
     src_path: Path,
     dst_path: Path,
@@ -718,8 +985,12 @@ def subset_font_to_codepoints(
     exclude_codepoints: Optional[Set[int]] = None,
     target_upem: Optional[int] = None,
     weight_class: Optional[int] = None,
+    scale: float = 1.0,
+    y_offset_pct: float = 0.0,
+    align_metrics_ratios: Optional[Dict[str, float]] = None,
+    scale_via_upem: bool = False,
 ) -> Path:
-    """Subset a font to a specific codepoint set and optionally normalize UPM."""
+    """Subset a font to a specific codepoint set and optionally normalize UPM/scale/y-offset."""
     with TTFont(str(src_path)) as font:
         best_cmap = font.getBestCmap() or {}
         all_cps = set(best_cmap.keys())
@@ -752,6 +1023,19 @@ def subset_font_to_codepoints(
 
         if target_upem is not None and font["head"].unitsPerEm != target_upem:
             scale_upem(font, target_upem)
+
+        if (
+            abs(float(scale) - 1.0) > 1e-6
+            or abs(float(y_offset_pct)) > 1e-6
+            or align_metrics_ratios
+        ):
+            apply_font_metrics_adjustments(
+                font,
+                scale=scale,
+                y_offset_pct=y_offset_pct,
+                align_metrics_ratios=align_metrics_ratios,
+                scale_via_upem=scale_via_upem,
+            )
 
         if weight_class is not None and "OS/2" in font:
             font["OS/2"].usWeightClass = weight_class
@@ -827,8 +1111,11 @@ def prepare_single_vf(
     keep_codepoints: Optional[Set[int]] = None,
     exclude_codepoints: Optional[Set[int]] = None,
     custom_axes: Optional[Dict[str, float]] = None,
+    scale: float = 1.0,
+    y_offset_pct: float = 0.0,
+    align_metrics_ratios: Optional[Dict[str, float]] = None,
 ) -> Dict[str, object]:
-    """Pin non-wght axes (with optional custom values), normalize wght to CSS 100..900 via avar, filter cmap, and save VF."""
+    """Pin non-wght axes (with optional custom values), normalize wght to CSS 100..900 via avar, filter cmap, adjust metrics, and save VF."""
     with TTFont(str(src_path)) as vf:
         pin_axes, applied, ignored = _resolve_vf_pin_axes(
             vf, custom_axes=custom_axes, font_label=src_path.name
@@ -852,8 +1139,13 @@ def prepare_single_vf(
                 keep_codepoints=keep_codepoints,
                 exclude_codepoints=exclude_codepoints,
             )
-        if "DSIG" in font:
-            del font["DSIG"]
+        metrics_info = apply_font_metrics_adjustments(
+            font,
+            scale=scale,
+            y_offset_pct=y_offset_pct,
+            align_metrics_ratios=align_metrics_ratios,
+            scale_via_upem=True,
+        )
 
         w_axis = [a for a in font["fvar"].axes if a.axisTag == "wght"][0]
         min_w, max_w = float(w_axis.minValue), float(w_axis.maxValue)
@@ -868,6 +1160,7 @@ def prepare_single_vf(
         "pinned_axes": pin_axes,
         "custom_axes_applied": applied,
         "custom_axes_ignored": ignored,
+        "metrics_adjust": metrics_info,
         "wght_remap": remap_info,
         "wght_bounds": [min_w, max_w],
         "cmap_removed": cmap_removed,
@@ -916,8 +1209,11 @@ def prepare_static_layer(
     out_dir: Path,
     keep_codepoints: Optional[Set[int]] = None,
     exclude_codepoints: Optional[Set[int]] = None,
+    scale: float = 1.0,
+    y_offset_pct: float = 0.0,
+    align_metrics_ratios: Optional[Dict[str, float]] = None,
 ) -> Tuple[Dict[str, object], Dict[str, object]]:
-    """Emit deduplicated static font files (preserving TTF/OTF flavor) with filtered cmap."""
+    """Emit deduplicated static font files (preserving TTF/OTF flavor) with filtered cmap and metrics."""
     out_dir.mkdir(parents=True, exist_ok=True)
     groups: Dict[Path, List[int]] = {}
     for w in TARGET_WEIGHTS:
@@ -953,6 +1249,10 @@ def prepare_static_layer(
                 keep_codepoints=keep_codepoints,
                 exclude_codepoints=exclude_codepoints,
                 weight_class=None,
+                scale=scale,
+                y_offset_pct=y_offset_pct,
+                align_metrics_ratios=align_metrics_ratios,
+                scale_via_upem=True,
             )
             with TTFont(str(dst_path), lazy=True) as out_f:
                 cmap_remaining = len(out_f.getBestCmap() or {})
@@ -962,8 +1262,13 @@ def prepare_static_layer(
                 cmap_removed = 0
                 if exclude_codepoints:
                     cmap_removed = filter_font_cmap(font, exclude_codepoints=exclude_codepoints)
-                if "DSIG" in font:
-                    del font["DSIG"]
+                apply_font_metrics_adjustments(
+                    font,
+                    scale=scale,
+                    y_offset_pct=y_offset_pct,
+                    align_metrics_ratios=align_metrics_ratios,
+                    scale_via_upem=True,
+                )
                 cmap_remaining = len(font.getBestCmap() or {})
                 font.save(str(dst_path))
 
@@ -998,6 +1303,11 @@ def prepare_static_layer(
     report_dict: Dict[str, object] = {
         "kind": "static",
         "unique_files": len(files_meta),
+        "metrics_adjust": {
+            "scale": float(scale),
+            "y_offset_pct": float(y_offset_pct),
+            "aligned_vertical_metrics": bool(align_metrics_ratios),
+        },
         "files": file_reports,
     }
     return layer_dict, report_dict
@@ -1006,11 +1316,23 @@ def prepare_static_layer(
 def _role_layer_key(spec: Optional[Dict[str, object]]) -> Optional[Tuple[object, ...]]:
     if spec is None:
         return None
+    scale_raw = spec.get("scale", 1.0)
+    scale_key = "auto" if scale_raw == "auto" else round(float(scale_raw or 1.0), 6)
+    y_key = round(float(spec.get("y_offset_pct", 0.0) or 0.0), 6)
     if spec.get("kind", "vf") == "vf":
         axes_key = tuple(sorted((str(k), round(float(v), 6)) for k, v in (spec.get("custom_axes") or {}).items()))
-        return ("vf", Path(spec["path"]).resolve(), axes_key)
+        return ("vf", Path(spec["path"]).resolve(), axes_key, scale_key, y_key)
     weights = spec["weights"]
-    return ("static", tuple((w, Path(weights[w]).resolve()) for w in TARGET_WEIGHTS))
+    return ("static", tuple((w, Path(weights[w]).resolve()) for w in TARGET_WEIGHTS), scale_key, y_key)
+
+
+def _spec_reference_path(spec: Optional[Dict[str, object]]) -> Optional[Path]:
+    if spec is None:
+        return None
+    if spec.get("kind", "vf") == "vf":
+        return Path(spec["path"])
+    weights = spec.get("weights") or {}
+    return Path(weights[400]) if 400 in weights else (Path(next(iter(weights.values()))) if weights else None)
 
 
 def build_layered_fonts(
@@ -1020,6 +1342,7 @@ def build_layered_fonts(
     digits_layer: Optional[Dict[str, object]],
     strip_pua: bool = True,
     digits_include_punct: bool = False,
+    align_metrics: bool = False,
 ) -> Tuple[List[Dict[str, object]], Dict[str, object]]:
     """Build mutually exclusive font layers (Digits -> Latin -> CJK) mixing VF and static sources."""
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -1030,8 +1353,30 @@ def build_layered_fonts(
     latin_set = expand_ranges(LATIN_RANGES) - digits_set
     pua_set = expand_ranges(PUA_RANGES) if strip_pua else set()
 
+    ref_cjk_path = _spec_reference_path(cjk_layer)
+    cjk_metrics_ratios = (
+        extract_vertical_metrics_ratios(ref_cjk_path)
+        if align_metrics and ref_cjk_path is not None
+        else None
+    )
+
     layers: List[Dict[str, object]] = []
     layer_reports: List[Dict[str, object]] = []
+
+    def _resolve_layer_scale(role: str, spec: Dict[str, object]) -> float:
+        raw_scale = spec.get("scale", 1.0)
+        if raw_scale == "auto":
+            if ref_cjk_path is None:
+                logger.warning("Cannot compute auto scale for %s without a CJK reference font; using 1.0.", role)
+                return 1.0
+            tgt_path = _spec_reference_path(spec)
+            computed = compute_auto_scale_factor(ref_cjk_path, tgt_path) if tgt_path else None
+            if computed is None:
+                logger.warning("Could not measure cap height for auto scale on %s; using 1.0.", role)
+                return 1.0
+            logger.info("Computed auto scale for %s: %s", role, computed)
+            return computed
+        return float(raw_scale if raw_scale is not None else 1.0)
 
     def _emit_layer(
         role: str,
@@ -1040,6 +1385,11 @@ def build_layered_fonts(
         keep_cps: Optional[Set[int]],
         excl_cps: Optional[Set[int]],
     ) -> None:
+        is_cjk = role == "cjk"
+        scale_val = 1.0 if is_cjk else _resolve_layer_scale(role, spec)
+        y_off_val = 0.0 if is_cjk else float(spec.get("y_offset_pct", 0.0) or 0.0)
+        align_ratios = None if is_cjk else cjk_metrics_ratios
+
         if spec.get("kind", "vf") == "vf":
             fname = f"{prefix}-VF.ttf"
             dst = out_dir / fname
@@ -1049,6 +1399,9 @@ def build_layered_fonts(
                 keep_codepoints=keep_cps,
                 exclude_codepoints=excl_cps,
                 custom_axes=spec.get("custom_axes"),
+                scale=scale_val,
+                y_offset_pct=y_off_val,
+                align_metrics_ratios=align_ratios,
             )
             min_w, max_w = meta["wght_bounds"]
             layers.append(
@@ -1069,6 +1422,9 @@ def build_layered_fonts(
                 out_dir,
                 keep_codepoints=keep_cps,
                 exclude_codepoints=excl_cps,
+                scale=scale_val,
+                y_offset_pct=y_off_val,
+                align_metrics_ratios=align_ratios,
             )
             layer_dict["role"] = role
             layers.append(layer_dict)
@@ -1116,6 +1472,7 @@ def build_layered_fonts(
         "mode": mode,
         "strip_pua": strip_pua,
         "digits_include_punct": digits_include_punct,
+        "align_metrics": bool(align_metrics and ref_cjk_path is not None),
         "layers": layer_reports,
     }
 
@@ -1225,6 +1582,10 @@ def build_weight_fonts(
     strip_pua: bool = True,
     digits_include_punct: bool = False,
     max_workers: Optional[int] = None,
+    latin_scale: float = 1.0,
+    digits_scale: float = 1.0,
+    latin_y_offset: float = 0.0,
+    digits_y_offset: float = 0.0,
 ) -> Dict[str, object]:
     """Produce final 100.ttf..900.ttf files by copying or subset-merging CJK/Latin/Digits."""
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -1247,6 +1608,10 @@ def build_weight_fonts(
             "digits_set": digits_set,
             "latin_set": latin_set,
             "pua_set": pua_set,
+            "latin_scale": float(latin_scale),
+            "digits_scale": float(digits_scale),
+            "latin_y_offset": float(latin_y_offset),
+            "digits_y_offset": float(digits_y_offset),
         }
         for w in TARGET_WEIGHTS
     ]
@@ -1285,6 +1650,13 @@ def _build_single_weight(task: Dict[str, object]) -> Tuple[int, Dict[str, object
     pua_set = set(task["pua_set"])
     digits_set = set(task["digits_set"])
     latin_set = set(task["latin_set"])
+    lat_scale = float(task.get("latin_scale", 1.0))
+    dig_scale = float(task.get("digits_scale", 1.0))
+    lat_y = float(task.get("latin_y_offset", 0.0))
+    dig_y = float(task.get("digits_y_offset", 0.0))
+    lat_custom = abs(lat_scale - 1.0) > 1e-6 or abs(lat_y) > 1e-6
+    dig_custom = abs(dig_scale - 1.0) > 1e-6 or abs(dig_y) > 1e-6
+    any_custom_metrics = lat_custom or dig_custom
 
     logger.info("Building weight %d (cjk=%s, latin=%s, digits=%s)",
                 w,
@@ -1297,7 +1669,7 @@ def _build_single_weight(task: Dict[str, object]) -> Tuple[int, Dict[str, object
 
     # Case 1: Single unified source (e.g. CJK == Latin == Digits, or only one role supplied)
     distinct_sources = {p.resolve() for p in (cjk_p, lat_p, dig_p) if p is not None}
-    if len(distinct_sources) == 1:
+    if len(distinct_sources) == 1 and not (cjk_p is not None and any_custom_metrics):
         src = next(p for p in (cjk_p, lat_p, dig_p) if p is not None)
         if cjk_p is None:
             # Latin-only / Digits-only mode (CJK=keep): restrict to Latin+Digits so MFGA handles CJK
@@ -1306,28 +1678,35 @@ def _build_single_weight(task: Dict[str, object]) -> Tuple[int, Dict[str, object
                 keep |= latin_set | digits_set
             elif dig_p is not None:
                 keep |= digits_set
-            subset_font_to_codepoints(
-                src,
-                final_path,
-                keep_codepoints=keep,
-                exclude_codepoints=pua_set,
-                weight_class=w,
-            )
+            if not (lat_p is not None and dig_p is not None and (abs(dig_scale - lat_scale) > 1e-6 or abs(dig_y - lat_y) > 1e-6)):
+                use_scale = lat_scale if lat_p is not None else dig_scale
+                use_y = lat_y if lat_p is not None else dig_y
+                subset_font_to_codepoints(
+                    src,
+                    final_path,
+                    keep_codepoints=keep,
+                    exclude_codepoints=pua_set,
+                    weight_class=w,
+                    scale=use_scale,
+                    y_offset_pct=use_y,
+                    scale_via_upem=False,
+                )
+                return w, {
+                    "strategy": "single-subset",
+                    "source": src.name,
+                }
+        else:
+            # Full font replacement (e.g. MiSans for CJK+Latin+Digits)
+            with TTFont(str(src)) as font:
+                pua_removed = strip_pua_from_font(font) if strip_pua else 0
+                if "OS/2" in font:
+                    font["OS/2"].usWeightClass = w
+                font.save(str(final_path))
             return w, {
-                "strategy": "single-subset",
+                "strategy": "direct-copy",
                 "source": src.name,
+                "pua_mappings_removed": pua_removed,
             }
-        # Full font replacement (e.g. MiSans for CJK+Latin+Digits)
-        with TTFont(str(src)) as font:
-            pua_removed = strip_pua_from_font(font) if strip_pua else 0
-            if "OS/2" in font:
-                font["OS/2"].usWeightClass = w
-            font.save(str(final_path))
-        return w, {
-            "strategy": "direct-copy",
-            "source": src.name,
-            "pua_mappings_removed": pua_removed,
-        }
 
     # Case 2: Multi-source mix -> subset non-overlapping ranges + normalize UPM + merge
     merge_inputs: List[Path] = []
@@ -1339,7 +1718,18 @@ def _build_single_weight(task: Dict[str, object]) -> Tuple[int, Dict[str, object
     with TTFont(str(base_for_upem), lazy=True) as bf:
         target_upem = int(bf["head"].unitsPerEm)
 
-    if dig_p is not None and (lat_p is None or dig_p.resolve() != lat_p.resolve()):
+    dig_differs_from_lat = (
+        lat_p is None
+        or dig_p is None
+        or dig_p.resolve() != lat_p.resolve()
+        or abs(dig_scale - lat_scale) > 1e-6
+        or abs(dig_y - lat_y) > 1e-6
+    )
+    dig_emitted = False
+    lat_emitted = False
+    lat_includes_digits = False
+
+    if dig_p is not None and dig_differs_from_lat and (cjk_p is None or dig_p.resolve() != cjk_p.resolve() or dig_custom):
         dig_sub = tmp_dir / "digits.ttf"
         subset_font_to_codepoints(
             dig_p,
@@ -1348,13 +1738,18 @@ def _build_single_weight(task: Dict[str, object]) -> Tuple[int, Dict[str, object
             exclude_codepoints=pua_set,
             target_upem=target_upem,
             weight_class=w,
+            scale=dig_scale,
+            y_offset_pct=dig_y,
+            scale_via_upem=False,
         )
         merge_inputs.append(dig_sub)
+        dig_emitted = True
 
-    if lat_p is not None and (cjk_p is None or lat_p.resolve() != cjk_p.resolve()):
+    if lat_p is not None and (cjk_p is None or lat_p.resolve() != cjk_p.resolve() or lat_custom):
         lat_keep = set(latin_set)
-        if dig_p is None or dig_p.resolve() == lat_p.resolve():
+        if dig_p is None or not dig_differs_from_lat:
             lat_keep |= digits_set
+            lat_includes_digits = True
         lat_sub = tmp_dir / "latin.ttf"
         subset_font_to_codepoints(
             lat_p,
@@ -1363,14 +1758,18 @@ def _build_single_weight(task: Dict[str, object]) -> Tuple[int, Dict[str, object
             exclude_codepoints=pua_set,
             target_upem=target_upem,
             weight_class=w,
+            scale=lat_scale,
+            y_offset_pct=lat_y,
+            scale_via_upem=False,
         )
         merge_inputs.append(lat_sub)
+        lat_emitted = True
 
     if cjk_p is not None:
         cjk_exclude = set(pua_set)
-        if lat_p is not None and lat_p.resolve() != cjk_p.resolve():
+        if lat_emitted:
             cjk_exclude |= latin_set
-        if dig_p is not None and dig_p.resolve() != cjk_p.resolve():
+        if dig_emitted or (lat_emitted and lat_includes_digits):
             cjk_exclude |= digits_set
         cjk_sub = tmp_dir / "cjk.ttf"
         subset_font_to_codepoints(

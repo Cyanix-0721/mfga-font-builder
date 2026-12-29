@@ -24,8 +24,12 @@ from font_ops import (
     build_cjk_fallback_font,
     build_layered_fonts,
     build_weight_fonts,
+    compute_auto_scale_factor,
+    parse_metrics_adjust_spec,
     parse_role_vf_axes,
+    parse_scale_value,
     parse_vf_axes_spec,
+    parse_y_offset_value,
     resolve_role_layer,
     resolve_role_weights,
     resolve_single_weight,
@@ -206,6 +210,26 @@ def format_applied_axes_summary(
     return ", ".join(parts)
 
 
+def format_metrics_summary(
+    *,
+    latin_scale: float,
+    digits_scale: float,
+    latin_y_offset: float,
+    digits_y_offset: float,
+) -> Optional[str]:
+    """Summarize non-default scale and baseline offsets concisely for descriptions and previews."""
+    parts: List[str] = []
+    if abs(latin_scale - 1.0) > 1e-6:
+        parts.append(f"latin={_format_axis_num(latin_scale)}")
+    if abs(digits_scale - 1.0) > 1e-6 and (abs(digits_scale - latin_scale) > 1e-6 or not parts):
+        parts.append(f"digits={_format_axis_num(digits_scale)}")
+    if abs(latin_y_offset) > 1e-6:
+        parts.append(f"latin_y={_format_axis_num(latin_y_offset)}%")
+    if abs(digits_y_offset) > 1e-6 and abs(digits_y_offset - latin_y_offset) > 1e-6:
+        parts.append(f"digits_y={_format_axis_num(digits_y_offset)}%")
+    return ", ".join(parts) if parts else None
+
+
 def build_module_description(
     *,
     build_mode: str,
@@ -216,6 +240,7 @@ def build_module_description(
     mfga_version: Optional[str],
     custom_description: Optional[str] = None,
     axes_summary: Optional[str] = None,
+    metrics_summary: Optional[str] = None,
 ) -> str:
     """Build a concise single-line module.prop description summarizing the active font combo."""
     if custom_description is not None:
@@ -248,6 +273,8 @@ def build_module_description(
     segments = [f"[{mode_tag}] {cjk_part}", lat_dig_part]
     if axes_summary:
         segments.append(f"Axes: {axes_summary}")
+    if metrics_summary:
+        segments.append(f"Scale: {metrics_summary}")
     if mfga_version:
         segments.append(f"Base: MFGA {mfga_version}")
     return " | ".join(segments)
@@ -398,6 +425,44 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         help="Custom non-wght VF axes override for Digits role (e.g. 'ROND=0').",
     )
     parser.add_argument(
+        "--metrics-adjust",
+        default=None,
+        help="Compact metrics adjustments (e.g. 'latin_scale=0.95,digits_scale=1.02,latin_y=-2').",
+    )
+    parser.add_argument(
+        "--latin-scale",
+        default=None,
+        help="Visual scale for Latin layer ('auto' or 0.5..2.0).",
+    )
+    parser.add_argument(
+        "--digits-scale",
+        default=None,
+        help="Visual scale for Digits layer ('auto' or 0.5..2.0).",
+    )
+    parser.add_argument(
+        "--latin-y-offset",
+        default=None,
+        help="Vertical baseline shift for Latin layer in %% of em (-25..25).",
+    )
+    parser.add_argument(
+        "--digits-y-offset",
+        default=None,
+        help="Vertical baseline shift for Digits layer in %% of em (-25..25).",
+    )
+    parser.add_argument(
+        "--align-metrics",
+        dest="align_metrics",
+        action="store_true",
+        default=True,
+        help="Align Latin/Digits vertical metrics (hhea/OS/2) to the primary CJK font (default: enabled).",
+    )
+    parser.add_argument(
+        "--no-align-metrics",
+        dest="align_metrics",
+        action="store_false",
+        help="Do not align Latin/Digits vertical metrics to the primary CJK font.",
+    )
+    parser.add_argument(
         "--keep-pua",
         action="store_true",
         help="Do not strip Private Use Area (PUA) codepoints from main fonts (default strips PUA).",
@@ -538,6 +603,34 @@ def main(argv: Optional[list[str]] = None) -> int:
     )
     applied_axes_by_role: Dict[str, Dict[str, float]] = {}
 
+    metrics_cfg = parse_metrics_adjust_spec(args.metrics_adjust)
+    lat_scale_spec = parse_scale_value(args.latin_scale) if args.latin_scale is not None else metrics_cfg.get("latin_scale")
+    dig_scale_spec = parse_scale_value(args.digits_scale) if args.digits_scale is not None else metrics_cfg.get("digits_scale")
+    lat_y_explicit = args.latin_y_offset is not None or "latin_y_offset" in metrics_cfg
+    dig_y_explicit = args.digits_y_offset is not None or "digits_y_offset" in metrics_cfg
+    lat_y_val = parse_y_offset_value(args.latin_y_offset) if args.latin_y_offset is not None else float(metrics_cfg.get("latin_y_offset", 0.0))
+    dig_y_val = parse_y_offset_value(args.digits_y_offset) if args.digits_y_offset is not None else float(metrics_cfg.get("digits_y_offset", 0.0))
+
+    lat_scale_eff: object = lat_scale_spec if lat_scale_spec is not None else 1.0
+    if dig_scale_spec is not None:
+        dig_scale_eff: object = dig_scale_spec
+    elif dig_follow == "follow-latin":
+        dig_scale_eff = lat_scale_eff
+    else:
+        dig_scale_eff = 1.0
+
+    dig_y_eff = dig_y_val if dig_y_explicit else (lat_y_val if dig_follow == "follow-latin" else 0.0)
+    lat_y_eff = lat_y_val if lat_y_explicit else 0.0
+
+    metrics_summary: Optional[str] = None
+    metrics_report: Dict[str, object] = {
+        "align_metrics": bool(args.align_metrics),
+        "latin_scale": lat_scale_eff,
+        "digits_scale": dig_scale_eff,
+        "latin_y_offset": lat_y_eff,
+        "digits_y_offset": dig_y_eff,
+    }
+
     built_fonts_dir = work_dir / "built_fonts"
     cjk_fallback_report: Dict[str, object] = {}
     fallback_font_path: Optional[Path] = None
@@ -568,8 +661,17 @@ def main(argv: Optional[list[str]] = None) -> int:
             role_reports["cjk"] = {"mode": "keep-upstream"}
 
         if lat_follow == "follow-cjk":
-            if cjk_layer_spec is not None and cjk_layer_spec.get("kind") == "vf" and role_axes["latin"] != role_axes["cjk"]:
-                lat_layer_spec = {**cjk_layer_spec, "custom_axes": dict(role_axes["latin"])}
+            if cjk_layer_spec is not None and (
+                (cjk_layer_spec.get("kind") == "vf" and role_axes["latin"] != role_axes["cjk"])
+                or lat_scale_eff != 1.0
+                or abs(lat_y_eff) > 1e-6
+            ):
+                lat_layer_spec = {
+                    **cjk_layer_spec,
+                    "custom_axes": dict(role_axes["latin"]),
+                    "scale": lat_scale_eff,
+                    "y_offset_pct": lat_y_eff,
+                }
             else:
                 lat_layer_spec = cjk_layer_spec
             role_reports["latin"] = {"mode": "follow-cjk", **({"custom_axes": dict(role_axes["latin"])} if role_axes["latin"] != role_axes["cjk"] and role_axes["latin"] else {})}
@@ -577,18 +679,41 @@ def main(argv: Optional[list[str]] = None) -> int:
             lat_layer_spec, role_reports["latin"] = resolve_role_layer(
                 "latin", lat_path, work_dir, custom_axes=role_axes["latin"] or None
             )
+            lat_layer_spec = {
+                **lat_layer_spec,
+                "scale": lat_scale_eff,
+                "y_offset_pct": lat_y_eff,
+            }
         else:
             role_reports["latin"] = {"mode": "keep-upstream"}
 
         if dig_follow == "follow-latin":
-            if lat_layer_spec is not None and lat_layer_spec.get("kind") == "vf" and role_axes["digits"] != role_axes["latin"]:
-                dig_layer_spec = {**lat_layer_spec, "custom_axes": dict(role_axes["digits"])}
+            if lat_layer_spec is not None and (
+                (lat_layer_spec.get("kind") == "vf" and role_axes["digits"] != role_axes["latin"])
+                or dig_scale_eff != lat_layer_spec.get("scale", 1.0)
+                or abs(dig_y_eff - float(lat_layer_spec.get("y_offset_pct", 0.0) or 0.0)) > 1e-6
+            ):
+                dig_layer_spec = {
+                    **lat_layer_spec,
+                    "custom_axes": dict(role_axes["digits"]),
+                    "scale": dig_scale_eff,
+                    "y_offset_pct": dig_y_eff,
+                }
             else:
                 dig_layer_spec = lat_layer_spec
             role_reports["digits"] = {"mode": "follow-latin", **({"custom_axes": dict(role_axes["digits"])} if role_axes["digits"] != role_axes["latin"] and role_axes["digits"] else {})}
         elif dig_follow == "follow-cjk":
-            if cjk_layer_spec is not None and cjk_layer_spec.get("kind") == "vf" and role_axes["digits"] != role_axes["cjk"]:
-                dig_layer_spec = {**cjk_layer_spec, "custom_axes": dict(role_axes["digits"])}
+            if cjk_layer_spec is not None and (
+                (cjk_layer_spec.get("kind") == "vf" and role_axes["digits"] != role_axes["cjk"])
+                or dig_scale_eff != 1.0
+                or abs(dig_y_eff) > 1e-6
+            ):
+                dig_layer_spec = {
+                    **cjk_layer_spec,
+                    "custom_axes": dict(role_axes["digits"]),
+                    "scale": dig_scale_eff,
+                    "y_offset_pct": dig_y_eff,
+                }
             else:
                 dig_layer_spec = cjk_layer_spec
             role_reports["digits"] = {"mode": "follow-cjk", **({"custom_axes": dict(role_axes["digits"])} if role_axes["digits"] != role_axes["cjk"] and role_axes["digits"] else {})}
@@ -596,6 +721,11 @@ def main(argv: Optional[list[str]] = None) -> int:
             dig_layer_spec, role_reports["digits"] = resolve_role_layer(
                 "digits", dig_path, work_dir, custom_axes=role_axes["digits"] or None
             )
+            dig_layer_spec = {
+                **dig_layer_spec,
+                "scale": dig_scale_eff,
+                "y_offset_pct": dig_y_eff,
+            }
         else:
             role_reports["digits"] = {"mode": "keep-upstream"}
 
@@ -606,11 +736,42 @@ def main(argv: Optional[list[str]] = None) -> int:
             digits_layer=dig_layer_spec,
             strip_pua=not args.keep_pua,
             digits_include_punct=args.digits_include_punct,
+            align_metrics=args.align_metrics,
         )
         build_mode = str(font_report["mode"])
+        lat_scale_applied = 1.0
+        dig_scale_applied = 1.0
+        lat_y_applied = 0.0
+        dig_y_applied = 0.0
         for lrep in font_report.get("layers", []):
+            role = str(lrep["role"])
             if lrep.get("custom_axes_applied"):
-                applied_axes_by_role[str(lrep["role"])] = dict(lrep["custom_axes_applied"])
+                applied_axes_by_role[role] = dict(lrep["custom_axes_applied"])
+            ma = lrep.get("metrics_adjust") or {}
+            if role == "latin":
+                lat_scale_applied = float(ma.get("scale", 1.0))
+                lat_y_applied = float(ma.get("y_offset_pct", 0.0))
+            elif role == "digits":
+                dig_scale_applied = float(ma.get("scale", 1.0))
+                dig_y_applied = float(ma.get("y_offset_pct", 0.0))
+        if dig_follow == "follow-latin" and not any(str(r["role"]) == "digits" for r in font_report.get("layers", [])):
+            dig_scale_applied = lat_scale_applied
+            dig_y_applied = lat_y_applied
+        metrics_report.update(
+            {
+                "align_metrics_applied": bool(font_report.get("align_metrics")),
+                "latin_scale_applied": lat_scale_applied,
+                "digits_scale_applied": dig_scale_applied,
+                "latin_y_offset_applied": lat_y_applied,
+                "digits_y_offset_applied": dig_y_applied,
+            }
+        )
+        metrics_summary = format_metrics_summary(
+            latin_scale=lat_scale_applied,
+            digits_scale=dig_scale_applied,
+            latin_y_offset=lat_y_applied,
+            digits_y_offset=dig_y_applied,
+        )
         axes_summary = format_applied_axes_summary(applied_axes_by_role)
 
         if args.cjk_fallback and args.cjk_fallback.strip().lower() not in {"", "keep", "none"}:
@@ -686,6 +847,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             mfga_version=mfga_ver,
             custom_description=args.module_description,
             axes_summary=axes_summary,
+            metrics_summary=metrics_summary,
         )
         out_zip_name = build_output_zip_name(resolved_module_name)
         out_zip_path = output_dir / out_zip_name
@@ -757,6 +919,42 @@ def main(argv: Optional[list[str]] = None) -> int:
 
         axes_summary = format_applied_axes_summary(applied_axes_by_role)
 
+        if lat_scale_eff == "auto":
+            lat_scale_num = (
+                compute_auto_scale_factor(cjk_weights[400], latin_weights[400])
+                if cjk_weights and latin_weights
+                else None
+            ) or 1.0
+        else:
+            lat_scale_num = float(lat_scale_eff)
+        if dig_scale_eff == "auto":
+            if dig_follow == "follow-latin" and dig_scale_spec is None:
+                dig_scale_num = lat_scale_num
+            else:
+                dig_scale_num = (
+                    compute_auto_scale_factor(cjk_weights[400], digits_weights[400])
+                    if cjk_weights and digits_weights
+                    else None
+                ) or 1.0
+        else:
+            dig_scale_num = float(dig_scale_eff)
+
+        metrics_report.update(
+            {
+                "align_metrics_applied": False,
+                "latin_scale_applied": lat_scale_num,
+                "digits_scale_applied": dig_scale_num,
+                "latin_y_offset_applied": lat_y_eff,
+                "digits_y_offset_applied": dig_y_eff,
+            }
+        )
+        metrics_summary = format_metrics_summary(
+            latin_scale=lat_scale_num,
+            digits_scale=dig_scale_num,
+            latin_y_offset=lat_y_eff,
+            digits_y_offset=dig_y_eff,
+        )
+
         # 2. Build 100.ttf..900.ttf
         font_report = build_weight_fonts(
             out_dir=built_fonts_dir,
@@ -766,6 +964,10 @@ def main(argv: Optional[list[str]] = None) -> int:
             digits_weights=digits_weights,
             strip_pua=not args.keep_pua,
             digits_include_punct=args.digits_include_punct,
+            latin_scale=lat_scale_num,
+            digits_scale=dig_scale_num,
+            latin_y_offset=lat_y_eff,
+            digits_y_offset=dig_y_eff,
         )
 
         # 2b. Optional CJK fallback: only fills codepoints missing from the main weights.
@@ -817,6 +1019,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             mfga_version=mfga_ver,
             custom_description=args.module_description,
             axes_summary=axes_summary,
+            metrics_summary=metrics_summary,
         )
         out_zip_name = build_output_zip_name(resolved_module_name)
         out_zip_path = output_dir / out_zip_name
@@ -855,6 +1058,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                     "digits": args.digits,
                     "cjk_fallback": args.cjk_fallback or "none",
                     "vf_axes": axes_summary or "",
+                    "metrics": metrics_summary or "",
                 },
                 vf_layers=built_layers if use_layered else None,
                 static_weight_fonts=(
@@ -885,8 +1089,11 @@ def main(argv: Optional[list[str]] = None) -> int:
             "cjk_axes": args.cjk_axes,
             "latin_axes": args.latin_axes,
             "digits_axes": args.digits_axes,
+            "align_metrics": args.align_metrics,
+            "metrics_adjust": args.metrics_adjust,
         },
         "vf_axes_applied": applied_axes_by_role,
+        "metrics": metrics_report,
         "roles": role_reports,
         "preset_resolutions": preset_resolutions,
         "font_build": font_report,
