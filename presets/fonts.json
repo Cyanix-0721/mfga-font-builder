@@ -1,5 +1,6 @@
 {
   "misans": {
+    "display_name": "MiSans",
     "description": "小米 MiSans 免费商用字体（简中 + 拉丁，10 静态字重）",
     "url": "https://hyperos.mi.com/font-download/MiSans.zip",
     "homepage": "https://hyperos.mi.com/font",
@@ -7,6 +8,7 @@
     "prefer_vf": false
   },
   "misans-l3": {
+    "display_name": "MiSans L3",
     "description": "小米 MiSans L3（GB18030-2022 生僻字扩展包；仅 Regular 单字重，不可单独作主字体，请用 --cjk-fallback）",
     "url": "https://hyperos.mi.com/font-download/MiSans_L3.zip",
     "homepage": "https://hyperos.mi.com/font",
@@ -14,6 +16,7 @@
     "prefer_vf": false
   },
   "noto-sans-cjk-sc": {
+    "display_name": "Noto Sans CJK",
     "description": "Google Noto Sans CJK SC（Android 默认简体中文，OFL 开源可变 TTF）",
     "url": "https://raw.githubusercontent.com/notofonts/noto-cjk/main/Sans/Variable/TTF/NotoSansCJKsc-VF.ttf",
     "homepage": "https://github.com/notofonts/noto-cjk",
@@ -21,6 +24,7 @@
     "prefer_vf": true
   },
   "noto-serif-cjk-sc": {
+    "display_name": "Noto Serif CJK",
     "description": "Google Noto Serif CJK SC（思源宋体简体中文，SIL OFL 1.1 可变 TTF）",
     "url": "https://raw.githubusercontent.com/notofonts/noto-cjk/main/Serif/Variable/TTF/NotoSerifCJKsc-VF.ttf",
     "homepage": "https://github.com/notofonts/noto-cjk",
@@ -28,6 +32,7 @@
     "prefer_vf": true
   },
   "lxgw-wenkai": {
+    "display_name": "LXGW WenKai",
     "description": "霞鹜文楷（LXGW WenKai v1.530，SIL OFL 1.1，Light/Regular/Medium 三静态字重）",
     "url": "https://github.com/lxgw/LxgwWenKai/releases/download/v1.530/lxgw-wenkai-v1.530.zip",
     "github_repo": "lxgw/LxgwWenKai",
@@ -37,6 +42,7 @@
     "prefer_vf": false
   },
   "lxgw-wenkai-gb": {
+    "display_name": "LXGW WenKai GB",
     "description": "霞鹜文楷 GB（大陆通用规范汉字表字形 v1.530，SIL OFL 1.1，三静态字重）",
     "url": "https://github.com/lxgw/LxgwWenkaiGB/releases/download/v1.530/lxgw-wenkai-gb-v1.530.zip",
     "github_repo": "lxgw/LxgwWenkaiGB",
@@ -46,6 +52,7 @@
     "prefer_vf": false
   },
   "google-sans": {
+    "display_name": "Google Sans",
     "description": "Google Sans（Pixel 系几何无衬线拉丁与数字，SIL OFL 1.1 可变 TTF）",
     "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/googlesans/GoogleSans%5BGRAD,opsz,wght%5D.ttf",
     "homepage": "https://github.com/googlefonts/googlesans",
@@ -53,6 +60,7 @@
     "prefer_vf": true
   },
   "google-sans-flex": {
+    "display_name": "Google Sans Flex",
     "description": "Google Sans Flex（六轴可变字体，SIL OFL 1.1 可变 TTF）",
     "url": "https://github.com/googlefonts/googlesans-flex/releases/download/v6.000/GoogleSansFlex-v6.000.zip",
     "github_repo": "googlefonts/googlesans-flex",
@@ -62,6 +70,7 @@
     "prefer_vf": true
   },
   "roboto": {
+    "display_name": "Roboto",
     "description": "Google Roboto 可变字体（Android 原生默认拉丁与数字）",
     "url": "https://github.com/googlefonts/roboto-3-classic/releases/download/v3.016/Roboto_v3.016.zip",
     "github_repo": "googlefonts/roboto-3-classic",
@@ -71,6 +80,7 @@
     "prefer_vf": true
   },
   "inter": {
+    "display_name": "Inter",
     "description": "Inter（现代无衬线英文字体与清晰数字）",
     "url": "https://github.com/rsms/inter/releases/download/v4.1/Inter-4.1.zip",
     "github_repo": "rsms/inter",
@@ -80,6 +90,7 @@
     "prefer_vf": true
   },
   "jetbrains-mono": {
+    "display_name": "JetBrains Mono",
     "description": "JetBrains Mono（高辨识度等宽数字与拉丁字体）",
     "url": "https://github.com/JetBrains/JetBrainsMono/releases/download/v2.304/JetBrainsMono-2.304.zip",
     "github_repo": "JetBrains/JetBrainsMono",
@@ -89,6 +100,7 @@
     "prefer_vf": false
   },
   "sn-pro": {
+    "display_name": "SN Pro",
     "description": "SN Pro（类 SF Pro Rounded 圆润无衬线拉丁与数字，SIL OFL 1.1 可变 TTF）",
     "url": "https://github.com/supernotes/sn-pro/releases/download/1.5.0/SN-Pro.zip",
     "github_repo": "supernotes/sn-pro",
@@ -98,6 +110,7 @@
     "prefer_vf": true
   },
   "geist": {
+    "display_name": "Geist",
     "description": "Vercel Geist Sans（现代极简几何无衬线拉丁与数字，SIL OFL 1.1 可变 TTF）",
     "url": "https://github.com/vercel/geist-font/releases/download/v1.10.0/geist-font-v1.10.0.zip",
     "github_repo": "vercel/geist-font",
@@ -107,6 +120,7 @@
     "prefer_vf": true
   },
   "maple-mono": {
+    "display_name": "Maple Mono",
     "description": "Maple Mono（圆角等宽拉丁与数字，SIL OFL 1.1 可变 TTF）",
     "url": "https://github.com/subframe7536/maple-font/releases/download/v7.9/MapleMono-Variable.zip",
     "github_repo": "subframe7536/maple-font",

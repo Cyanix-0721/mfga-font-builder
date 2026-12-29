@@ -263,6 +263,167 @@ class TestMfgaPatching(unittest.TestCase):
         for key, item in presets.items():
             self.assertTrue(item["url"].startswith("https://"), f"Bad URL in preset {key}")
 
+    def test_all_presets_have_display_name(self) -> None:
+        presets = json.loads((REPO_ROOT / "presets" / "fonts.json").read_text(encoding="utf-8"))
+        self.assertEqual(len(presets), 14)
+        for key, item in presets.items():
+            dn = item.get("display_name")
+            self.assertIsInstance(dn, str, f"Missing display_name in preset {key}")
+            self.assertTrue(dn.strip(), f"Empty display_name in preset {key}")
+
+    def test_patch_module_prop_updates_and_appends_description(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "module.prop").write_text(
+                "id=MFGA\nname=Old\ndescription=Old verbose upstream desc\nversion=1.0\n",
+                encoding="utf-8",
+            )
+            meta = mfga_pack.patch_module_prop(
+                root,
+                module_name="MFGA MiSans",
+                module_description="[VF] CJK: MiSans\n| Base: MFGA 1717180006",
+            )
+            text = (root / "module.prop").read_text(encoding="utf-8")
+            self.assertEqual(meta["description"], "[VF] CJK: MiSans | Base: MFGA 1717180006")
+            self.assertIn("description=[VF] CJK: MiSans | Base: MFGA 1717180006", text)
+            self.assertNotIn("Old verbose upstream desc", text)
+
+            # When description and name lines are missing, they should be appended.
+            (root / "module.prop").write_text("id=MFGA\nversion=1.0\n", encoding="utf-8")
+            meta2 = mfga_pack.patch_module_prop(
+                root,
+                module_name="MFGA Auto",
+                module_description="[Static] CJK: LXGW WenKai",
+            )
+            text2 = (root / "module.prop").read_text(encoding="utf-8")
+            self.assertEqual(meta2["name"], "MFGA Auto")
+            self.assertEqual(meta2["description"], "[Static] CJK: LXGW WenKai")
+            self.assertIn("name=MFGA Auto", text2)
+            self.assertIn("description=[Static] CJK: LXGW WenKai", text2)
+
+    def test_resolve_module_name_auto_and_custom(self) -> None:
+        presets = json.loads((REPO_ROOT / "presets" / "fonts.json").read_text(encoding="utf-8"))
+        self.assertEqual(
+            build_cli.resolve_module_name(
+                "Custom Name",
+                cjk_label="MiSans",
+                cjk_fallback_label=None,
+                latin_label="MiSans",
+                digits_label="MiSans",
+            ),
+            "Custom Name",
+        )
+        self.assertEqual(
+            build_cli.resolve_module_name(
+                "auto",
+                cjk_label="MiSans",
+                cjk_fallback_label=None,
+                latin_label="MiSans",
+                digits_label="MiSans",
+            ),
+            "MFGA MiSans",
+        )
+        self.assertEqual(
+            build_cli.resolve_module_name(
+                "",
+                cjk_label="MiSans",
+                cjk_fallback_label="MiSans L3",
+                latin_label="Google Sans Flex",
+                digits_label="Google Sans Flex",
+            ),
+            "MFGA MiSans + MiSans L3 + Google Sans Flex",
+        )
+        self.assertEqual(
+            build_cli.resolve_module_name(
+                "auto",
+                cjk_label="LXGW WenKai GB",
+                cjk_fallback_label=None,
+                latin_label="SN Pro",
+                digits_label="Maple Mono",
+            ),
+            "MFGA LXGW WenKai GB + SN Pro + Maple Mono",
+        )
+        self.assertEqual(
+            build_cli.resolve_module_name(
+                "auto",
+                cjk_label=None,
+                cjk_fallback_label=None,
+                latin_label="Roboto",
+                digits_label="Roboto",
+            ),
+            "MFGA Roboto Latin",
+        )
+        self.assertEqual(
+            build_cli.resolve_module_name(
+                "auto",
+                cjk_label=None,
+                cjk_fallback_label=None,
+                latin_label=None,
+                digits_label="Maple Mono",
+            ),
+            "MFGA Maple Mono Digits",
+        )
+        self.assertEqual(
+            build_cli.format_source_label("https://example.com/fonts/My_Custom-Font.zip?v=1", presets),
+            "My Custom Font",
+        )
+        with tempfile.TemporaryDirectory() as td:
+            local_dir = Path(td)
+            (local_dir / ".gitkeep").write_text("", encoding="utf-8")
+            self.assertEqual(build_cli.format_source_label("local", presets, local_dir), "Local")
+            (local_dir / "HarmonyOS_Sans-Regular.ttf").write_bytes(b"")
+            self.assertEqual(
+                build_cli.format_source_label("local", presets, local_dir),
+                "HarmonyOS Sans Regular",
+            )
+
+    def test_build_module_description_formats_vf_static_and_custom(self) -> None:
+        self.assertEqual(
+            build_cli.build_module_description(
+                build_mode="variable-font",
+                cjk_label="MiSans",
+                cjk_fallback_label="MiSans L3",
+                latin_label="Google Sans Flex",
+                digits_label="Google Sans Flex",
+                mfga_version="1717180006",
+            ),
+            "[VF] CJK: MiSans (+MiSans L3) | Latin/Digits: Google Sans Flex | Base: MFGA 1717180006",
+        )
+        self.assertEqual(
+            build_cli.build_module_description(
+                build_mode="static-weights",
+                cjk_label="LXGW WenKai GB",
+                cjk_fallback_label=None,
+                latin_label="SN Pro",
+                digits_label="Maple Mono",
+                mfga_version="1717180006",
+            ),
+            "[Static] CJK: LXGW WenKai GB | Latin: SN Pro | Digits: Maple Mono | Base: MFGA 1717180006",
+        )
+        self.assertEqual(
+            build_cli.build_module_description(
+                build_mode="variable-font",
+                cjk_label="MiSans",
+                cjk_fallback_label=None,
+                latin_label="MiSans",
+                digits_label="MiSans",
+                mfga_version="1.0",
+                custom_description="My custom\nline two",
+            ),
+            "My custom line two",
+        )
+
+    def test_workflow_module_name_auto_and_release_uses_resolved_name(self) -> None:
+        wf_text = (REPO_ROOT / ".github" / "workflows" / "build-mfga.yml").read_text(
+            encoding="utf-8"
+        )
+        idx = wf_text.index("module_name:")
+        block = wf_text[idx : idx + 220]
+        self.assertIn("required: false", block)
+        self.assertIn('default: "auto"', block)
+        self.assertIn("resolved_module_name", wf_text)
+        self.assertIn('--title "${RELEASE_TITLE_NAME} (${TAG})"', wf_text)
+
 
 class TestDownloadAndWorkflow(unittest.TestCase):
     def test_download_file_only_sends_github_token_to_api_host(self) -> None:

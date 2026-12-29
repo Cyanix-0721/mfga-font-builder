@@ -140,6 +140,7 @@ uv run --with-requirements requirements.txt python scripts/build.py \
    - `cjk_fallback_source` / `custom_cjk_fallback_url`：下拉选 `none`（默认）、`misans-l3`、`noto-sans-cjk-sc`、`noto-serif-cjk-sc`、`misans`、`lxgw-wenkai`、`lxgw-wenkai-gb`、`local`（读取 `fonts/cjk-fallback/`），或填自定义直链；仅补主字体缺失码位，不改主字重。
    - `latin_source` / `custom_latin_url`：下拉选 `follow-cjk`、预设名（`google-sans-flex`、`google-sans`、`roboto`、`inter`、`sn-pro`、`geist`、`maple-mono`、`misans`、`jetbrains-mono`）、`local` 或 `keep`；如需自定义直链，填在 `custom_latin_url`。
    - `digits_source` / `custom_digits_url`：下拉选 `follow-latin`、`follow-cjk`、预设名（`google-sans-flex`、`google-sans`、`roboto`、`jetbrains-mono`、`inter`、`sn-pro`、`geist`、`maple-mono`、`misans`）、`local` 或 `keep`；如需自定义直链，填在 `custom_digits_url`。
+   - `module_name`：留空或填 `auto`（默认）时按所选字体组合自动生成（如 `MFGA MiSans + MiSans L3 + Google Sans Flex`），也可手动填写自定义名称；构建摘要会同步写入 `module.prop` 的 `description`。
    - `prefer_vf`：默认勾选（所选字体源均为 VF 时直接输出真 VF 模块并改写 `fonts.xml`）。
    - `strip_pua`：默认勾选（清理私用区冲突）。
    - `publish_release`：勾选后会自动创建 GitHub Release 并挂载打包好的 `.zip`（默认仅作为 Workflow Artifact 保留）。
@@ -158,7 +159,8 @@ uv run --with-requirements requirements.txt python scripts/build.py \
 | `--prefer-vf` | `false`（CI 默认 `true`） | 当目录内同时存在静态字重和可变字体时，优先使用可变字体（静态模式下按命名实例映射坐标） |
 | `--output-vf` | `false`（CI 随 `prefer_vf` 默认开启） | 所有启用字体源均提供 `wght` 可变字体时，直接输出真 VF 模块并改写 `fonts.xml`（体积更小且支持 Android 12+ 连续调字重；WebUI 符号上色仅作用于静态 `100.ttf`–`900.ttf`） |
 | `--keep-pua` | `false` | 保留主字体原有私用区（PUA）码位（默认自动清理） |
-| `--module-name` | `MFGA Custom Font` | 写入 `module.prop` 的模块显示名称 |
+| `--module-name` | `auto` | 写入 `module.prop` 的模块显示名称（`auto` 或留空时按实际组合自动命名） |
+| `--module-description` | 自动摘要 | 可选覆盖 `module.prop` 的 `description`（默认写入 `[VF/Static] CJK / Latin / Digits / Base` 单行摘要） |
 | `--keep-update-json` | `false` | 保留 `module.prop` 中的 `updateJson`（默认移除，防止被上游在线更新覆盖） |
 | `--no-preview` | `false` | 跳过生成 `dist/preview.png` 多字重样本预览图 |
 | `--output-dir` | `dist` | 输出目录 |

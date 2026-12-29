@@ -6,11 +6,13 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import re
 import shutil
 import sys
 import zipfile
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
+from urllib.parse import unquote
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPT_DIR.parent
@@ -52,6 +54,132 @@ def load_presets(presets_file: Path) -> Dict[str, dict]:
 def build_output_zip_name(module_name: str) -> str:
     """Build output zip filename from module_name without appending MFGA version suffix."""
     return f"{slugify_name(module_name)}.zip"
+
+
+_FONT_LABEL_EXTS = (".zip", ".ttf", ".otf", ".ttc")
+
+
+def _clean_stem_label(name: str) -> str:
+    base = name.strip()
+    lower = base.lower()
+    for ext in _FONT_LABEL_EXTS:
+        if lower.endswith(ext):
+            base = base[: -len(ext)]
+            break
+    base = re.sub(r"[_-]+", " ", base)
+    return re.sub(r"\s+", " ", base).strip()
+
+
+def _first_font_label_in_dir(directory: Path) -> Optional[str]:
+    if not directory.is_dir():
+        return None
+    for entry in sorted(directory.iterdir()):
+        if entry.is_file() and entry.name != ".gitkeep" and entry.suffix.lower() in _FONT_LABEL_EXTS:
+            label = _clean_stem_label(entry.name)
+            if label:
+                return label
+    return None
+
+
+def format_source_label(
+    spec: Optional[str],
+    presets: Dict[str, dict],
+    resolved_path: Optional[Path] = None,
+) -> Optional[str]:
+    """Return a concise human-readable font source label for auto naming and descriptions."""
+    if spec is None:
+        return None
+    clean = spec.strip()
+    lower = clean.lower()
+    if lower in {"", "keep", "none"}:
+        return None
+    if lower in presets:
+        return str(presets[lower].get("display_name") or lower)
+    if lower == "local":
+        if resolved_path is not None and resolved_path.is_dir():
+            found = _first_font_label_in_dir(resolved_path)
+            if found:
+                return found
+        return "Local"
+    if lower.startswith(("http://", "https://")):
+        fname = unquote(clean.split("?", 1)[0].rsplit("/", 1)[-1])
+        return _clean_stem_label(fname) or "Custom"
+    if resolved_path is not None and resolved_path.is_dir():
+        return _first_font_label_in_dir(resolved_path) or _clean_stem_label(resolved_path.name) or "Local"
+    return _clean_stem_label(Path(clean).name) or "Custom"
+
+
+def resolve_module_name(
+    requested: Optional[str],
+    *,
+    cjk_label: Optional[str],
+    cjk_fallback_label: Optional[str],
+    latin_label: Optional[str],
+    digits_label: Optional[str],
+) -> str:
+    """Resolve explicit module name or auto-compose a deduplicated MFGA name from active sources."""
+    req = (requested or "").strip()
+    if req and req.lower() != "auto":
+        return req
+
+    if cjk_label is None:
+        if latin_label and digits_label and latin_label.lower() != digits_label.lower():
+            return f"MFGA {latin_label} + {digits_label} Latin"
+        if latin_label:
+            return f"MFGA {latin_label} Latin"
+        if digits_label:
+            return f"MFGA {digits_label} Digits"
+        return "MFGA Custom Font"
+
+    parts: List[str] = []
+    seen: set[str] = set()
+    for lbl in (cjk_label, cjk_fallback_label, latin_label, digits_label):
+        if not lbl:
+            continue
+        key = lbl.lower()
+        if key not in seen:
+            seen.add(key)
+            parts.append(lbl)
+    return f"MFGA {' + '.join(parts)}" if parts else "MFGA Custom Font"
+
+
+def build_module_description(
+    *,
+    build_mode: str,
+    cjk_label: Optional[str],
+    cjk_fallback_label: Optional[str],
+    latin_label: Optional[str],
+    digits_label: Optional[str],
+    mfga_version: Optional[str],
+    custom_description: Optional[str] = None,
+) -> str:
+    """Build a concise single-line module.prop description summarizing the active font combo."""
+    if custom_description is not None:
+        cleaned = " ".join(custom_description.splitlines()).strip()
+        if cleaned:
+            return cleaned
+
+    mode_tag = "VF" if build_mode == "variable-font" else "Static"
+    cjk_part = f"CJK: {cjk_label or 'Upstream'}"
+    if cjk_fallback_label:
+        cjk_part += f" (+{cjk_fallback_label})"
+
+    if latin_label and digits_label:
+        if latin_label.lower() == digits_label.lower():
+            lat_dig_part = f"Latin/Digits: {latin_label}"
+        else:
+            lat_dig_part = f"Latin: {latin_label} | Digits: {digits_label}"
+    elif latin_label:
+        lat_dig_part = f"Latin: {latin_label} | Digits: Upstream"
+    elif digits_label:
+        lat_dig_part = f"Latin: Upstream | Digits: {digits_label}"
+    else:
+        lat_dig_part = "Latin/Digits: Upstream"
+
+    segments = [f"[{mode_tag}] {cjk_part}", lat_dig_part]
+    if mfga_version:
+        segments.append(f"Base: MFGA {mfga_version}")
+    return " | ".join(segments)
 
 
 def _preset_download_dest(work_dir: Path, role: str, preset_name: str, url: str) -> Path:
@@ -185,8 +313,13 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--module-name",
-        default="MFGA Custom Font",
-        help="Custom module display name written to module.prop.",
+        default="auto",
+        help="Custom module display name written to module.prop ('auto' or empty composes from active fonts).",
+    )
+    parser.add_argument(
+        "--module-description",
+        default=None,
+        help="Optional override for module.prop description (default writes a concise build summary).",
     )
     parser.add_argument(
         "--keep-update-json",
@@ -302,6 +435,16 @@ def main(argv: Optional[list[str]] = None) -> int:
     built_fonts_dir = work_dir / "built_fonts"
     cjk_fallback_report: Dict[str, object] = {}
     fallback_font_path: Optional[Path] = None
+    fb_input: Optional[Path] = None
+
+    cjk_label = format_source_label(args.cjk, presets, cjk_path)
+    latin_label = cjk_label if lat_follow == "follow-cjk" else format_source_label(args.latin, presets, lat_path)
+    if dig_follow == "follow-latin":
+        digits_label = latin_label
+    elif dig_follow == "follow-cjk":
+        digits_label = cjk_label
+    else:
+        digits_label = format_source_label(args.digits, presets, dig_path)
 
     # 2. Try true Variable Font output mode if requested
     use_output_vf = False
@@ -404,19 +547,41 @@ def main(argv: Optional[list[str]] = None) -> int:
             if not cjk_fallback_report.get("generated"):
                 fallback_font_path = None
 
-        mfga_zip, _ = fetch_or_locate_mfga_zip(args.mfga_source, work_dir / "mfga_dl")
-        out_zip_name = build_output_zip_name(args.module_name)
+        mfga_zip, mfga_ver = fetch_or_locate_mfga_zip(args.mfga_source, work_dir / "mfga_dl")
+        cjk_fallback_label = (
+            format_source_label(args.cjk_fallback, presets, fb_input)
+            if fallback_font_path is not None
+            else None
+        )
+        resolved_module_name = resolve_module_name(
+            args.module_name,
+            cjk_label=cjk_label,
+            cjk_fallback_label=cjk_fallback_label,
+            latin_label=latin_label,
+            digits_label=digits_label,
+        )
+        resolved_module_description = build_module_description(
+            build_mode=build_mode,
+            cjk_label=cjk_label,
+            cjk_fallback_label=cjk_fallback_label,
+            latin_label=latin_label,
+            digits_label=digits_label,
+            mfga_version=mfga_ver,
+            custom_description=args.module_description,
+        )
+        out_zip_name = build_output_zip_name(resolved_module_name)
         out_zip_path = output_dir / out_zip_name
         pack_report = inject_vf_fonts_and_pack(
             mfga_zip=mfga_zip,
             vf_layers=vf_layers,
             output_zip=out_zip_path,
             work_dir=work_dir,
-            module_name=args.module_name,
+            module_name=resolved_module_name,
             keep_update_json=args.keep_update_json,
             fallback_font=fallback_font_path,
             fallback_filename=fallback_font_path.name if fallback_font_path is not None else "CustomCJK-Fallback.ttf",
             replace_cjk=cjk_vf_file is not None,
+            module_description=resolved_module_description,
         )
     else:
         build_mode = "static-weights"
@@ -492,8 +657,29 @@ def main(argv: Optional[list[str]] = None) -> int:
                 fallback_font_path = None
 
         # 3. Fetch MFGA base zip and package
-        mfga_zip, _ = fetch_or_locate_mfga_zip(args.mfga_source, work_dir / "mfga_dl")
-        out_zip_name = build_output_zip_name(args.module_name)
+        mfga_zip, mfga_ver = fetch_or_locate_mfga_zip(args.mfga_source, work_dir / "mfga_dl")
+        cjk_fallback_label = (
+            format_source_label(args.cjk_fallback, presets, fb_input)
+            if fallback_font_path is not None
+            else None
+        )
+        resolved_module_name = resolve_module_name(
+            args.module_name,
+            cjk_label=cjk_label,
+            cjk_fallback_label=cjk_fallback_label,
+            latin_label=latin_label,
+            digits_label=digits_label,
+        )
+        resolved_module_description = build_module_description(
+            build_mode=build_mode,
+            cjk_label=cjk_label,
+            cjk_fallback_label=cjk_fallback_label,
+            latin_label=latin_label,
+            digits_label=digits_label,
+            mfga_version=mfga_ver,
+            custom_description=args.module_description,
+        )
+        out_zip_name = build_output_zip_name(resolved_module_name)
         out_zip_path = output_dir / out_zip_name
 
         pack_report = inject_fonts_and_pack(
@@ -501,10 +687,11 @@ def main(argv: Optional[list[str]] = None) -> int:
             built_fonts_dir=built_fonts_dir,
             output_zip=out_zip_path,
             work_dir=work_dir,
-            module_name=args.module_name,
+            module_name=resolved_module_name,
             keep_update_json=args.keep_update_json,
             fallback_font=fallback_font_path,
             fallback_filename=fallback_font_path.name if fallback_font_path is not None else "CustomCJK-Fallback.ttf",
+            module_description=resolved_module_description,
         )
 
     if args.no_preview:
@@ -522,7 +709,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             preview_report = generate_preview_image(
                 preview_path,
                 mode=build_mode,
-                module_name=args.module_name,
+                module_name=resolved_module_name,
                 inputs_summary={
                     "cjk": args.cjk,
                     "latin": args.latin,
@@ -544,6 +731,8 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     full_report = {
         "mode": build_mode,
+        "resolved_module_name": resolved_module_name,
+        "resolved_module_description": resolved_module_description,
         "inputs": {
             "mfga_source": args.mfga_source,
             "cjk": args.cjk,

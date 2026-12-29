@@ -105,9 +105,9 @@ on:
         default: ""
         type: string
       module_name:
-        description: "打包后的模块显示名称（写入 module.prop）"
-        required: true
-        default: "MFGA MiSans"
+        description: "模块显示名称（留空或填 auto 时按所选字体自动生成）"
+        required: false
+        default: "auto"
         type: string
       prefer_vf:
         description: "优先使用可变字体（所选字体均为 VF 时直接输出真可变字体模块并改写 fonts.xml，体积更小且支持无极调字重）"
@@ -173,12 +173,13 @@ jobs:
           LATIN_VAL="$(trim "$CUSTOM_LATIN_URL")";   LATIN_VAL="${LATIN_VAL:-$LATIN_SOURCE}"
           DIGITS_VAL="$(trim "$CUSTOM_DIGITS_URL")"; DIGITS_VAL="${DIGITS_VAL:-$DIGITS_SOURCE}"
           CJK_FALLBACK_VAL="$(trim "$CUSTOM_CJK_FALLBACK_URL")"; CJK_FALLBACK_VAL="${CJK_FALLBACK_VAL:-$CJK_FALLBACK_SOURCE}"
+          MODULE_NAME_VAL="$(trim "$MODULE_NAME")";  MODULE_NAME_VAL="${MODULE_NAME_VAL:-auto}"
           args=(
             --mfga-source "$MFGA_VAL"
             --cjk "$CJK_VAL"
             --latin "$LATIN_VAL"
             --digits "$DIGITS_VAL"
-            --module-name "$MODULE_NAME"
+            --module-name "$MODULE_NAME_VAL"
             --output-dir dist
             --clean
           )
@@ -229,6 +230,9 @@ jobs:
         run: |
           TAG="build-$(date -u +%Y%m%d-%H%M%S)-r${GITHUB_RUN_NUMBER}"
           ZIP_FILE="$(ls dist/*.zip | head -n 1)"
+          RELEASE_TITLE_NAME="$(python3 -c 'import json; d=json.load(open("dist/build-report.json", encoding="utf-8")); print(d.get("resolved_module_name") or "")' 2>/dev/null || true)"
+          RELEASE_TITLE_NAME="${RELEASE_TITLE_NAME:-$MODULE_NAME}"
+          RELEASE_TITLE_NAME="${RELEASE_TITLE_NAME:-MFGA Custom Font}"
           ASSETS=("$ZIP_FILE" "dist/build-report.json")
           NOTES="Built via GitHub Actions manual workflow."
           if [ -f dist/preview.png ]; then
@@ -236,5 +240,5 @@ jobs:
             NOTES+=$'\n\n'"![Font Preview](https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/preview.png)"
           fi
           gh release create "$TAG" "${ASSETS[@]}" \
-            --title "${MODULE_NAME} (${TAG})" \
+            --title "${RELEASE_TITLE_NAME} (${TAG})" \
             --notes "$NOTES"

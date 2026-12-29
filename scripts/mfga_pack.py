@@ -291,16 +291,23 @@ def patch_module_prop(
     module_root: Path,
     module_name: Optional[str],
     keep_update_json: bool = False,
+    module_description: Optional[str] = None,
 ) -> Dict[str, str]:
-    """Update module.prop name and optionally strip updateJson to prevent overwrite."""
+    """Update module.prop name/description and optionally strip updateJson to prevent overwrite."""
     prop_path = module_root / "module.prop"
     if not prop_path.is_file():
         logger.warning("module.prop not found in %s", module_root)
         return {}
 
+    desc_clean: Optional[str] = None
+    if module_description is not None:
+        desc_clean = " ".join(module_description.splitlines()).strip() or None
+
     lines = prop_path.read_text(encoding="utf-8", errors="replace").splitlines()
     new_lines: List[str] = []
     parsed: Dict[str, str] = {}
+    saw_name = False
+    saw_description = False
 
     for line in lines:
         stripped = line.strip()
@@ -311,10 +318,23 @@ def patch_module_prop(
         key_clean = key.strip()
         if key_clean == "updateJson" and not keep_update_json:
             continue
-        if key_clean == "name" and module_name:
-            val = module_name
+        if key_clean == "name":
+            saw_name = True
+            if module_name:
+                val = module_name
+        elif key_clean == "description":
+            saw_description = True
+            if desc_clean is not None:
+                val = desc_clean
         parsed[key_clean] = val.strip()
         new_lines.append(f"{key_clean}={val.strip()}")
+
+    if module_name and not saw_name:
+        parsed["name"] = module_name.strip()
+        new_lines.append(f"name={parsed['name']}")
+    if desc_clean is not None and not saw_description:
+        parsed["description"] = desc_clean
+        new_lines.append(f"description={desc_clean}")
 
     prop_path.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
     return parsed
@@ -398,6 +418,7 @@ def inject_fonts_and_pack(
     keep_update_json: bool = False,
     fallback_font: Optional[Path] = None,
     fallback_filename: str = "CustomCJK-Fallback.ttf",
+    module_description: Optional[str] = None,
 ) -> Dict[str, object]:
     """Extract MFGA base zip, replace 100..900.ttf, validate, and repackage flashable zip."""
     extract_dir = work_dir / "mfga_unpacked"
@@ -440,6 +461,7 @@ def inject_fonts_and_pack(
         module_root,
         module_name=module_name,
         keep_update_json=keep_update_json,
+        module_description=module_description,
     )
     xml_checked = validate_fonts_xml(module_root)
 
@@ -587,6 +609,7 @@ def inject_vf_fonts_and_pack(
     fallback_font: Optional[Path] = None,
     fallback_filename: str = "CustomCJK-Fallback.ttf",
     replace_cjk: bool = True,
+    module_description: Optional[str] = None,
 ) -> Dict[str, object]:
     """Extract MFGA base zip, install true VF fonts, rewrite fonts.xml, remove static weights, and pack."""
     extract_dir = work_dir / "mfga_unpacked"
@@ -638,6 +661,7 @@ def inject_vf_fonts_and_pack(
         module_root,
         module_name=module_name,
         keep_update_json=keep_update_json,
+        module_description=module_description,
     )
     xml_checked = validate_fonts_xml(module_root)
 
