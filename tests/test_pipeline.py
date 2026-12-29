@@ -4,12 +4,14 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 import tempfile
 import unittest
 import zipfile
 import xml.etree.ElementTree as ET
 from pathlib import Path
+from unittest.mock import MagicMock, patch
 
 from fontTools.fontBuilder import FontBuilder
 from fontTools.pens.ttGlyphPen import TTGlyphPen
@@ -112,6 +114,53 @@ class TestMfgaPatching(unittest.TestCase):
         self.assertIn("inter", presets)
         for key, item in presets.items():
             self.assertTrue(item["url"].startswith("https://"), f"Bad URL in preset {key}")
+
+
+class TestDownloadAndWorkflow(unittest.TestCase):
+    def test_download_file_only_sends_github_token_to_api_host(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            mock_resp = MagicMock()
+            mock_resp.__enter__.return_value = mock_resp
+            mock_resp.__exit__.return_value = False
+            mock_resp.iter_content.return_value = [b"ok"]
+
+            with patch.dict(os.environ, {"GITHUB_TOKEN": "ghs_test_token"}, clear=False):
+                os.environ.pop("GH_TOKEN", None)
+                with patch.object(mfga_pack.requests, "get", return_value=mock_resp) as mock_get:
+                    mfga_pack.download_file(
+                        "https://github.com/googlefonts/googlesans-flex/releases/download/v6.000/GoogleSansFlex-v6.000.zip",
+                        d / "gsf.zip",
+                    )
+                    rel_headers = mock_get.call_args.kwargs["headers"]
+                    self.assertNotIn("Authorization", rel_headers)
+
+                    mfga_pack.download_file(
+                        "https://api.github.com/repos/example/repo/releases/assets/123",
+                        d / "asset.zip",
+                    )
+                    api_headers = mock_get.call_args.kwargs["headers"]
+                    self.assertEqual(api_headers.get("Authorization"), "Bearer ghs_test_token")
+
+    def test_google_sans_flex_preset_uses_pinned_release_url(self) -> None:
+        presets = json.loads((REPO_ROOT / "presets" / "fonts.json").read_text(encoding="utf-8"))
+        gsf_url = presets["google-sans-flex"]["url"]
+        self.assertEqual(
+            gsf_url,
+            "https://github.com/googlefonts/googlesans-flex/releases/download/v6.000/GoogleSansFlex-v6.000.zip",
+        )
+        self.assertNotIn("GRAD", gsf_url)
+
+    def test_workflow_uses_node24_actions(self) -> None:
+        wf_text = (REPO_ROOT / ".github" / "workflows" / "build-mfga.yml").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("uses: actions/checkout@v7", wf_text)
+        self.assertIn("uses: actions/setup-python@v7", wf_text)
+        self.assertIn("uses: actions/upload-artifact@v7", wf_text)
+        self.assertNotIn("actions/checkout@v4", wf_text)
+        self.assertNotIn("actions/setup-python@v5", wf_text)
+        self.assertNotIn("actions/upload-artifact@v4", wf_text)
 
 
 class TestCjkFallback(unittest.TestCase):

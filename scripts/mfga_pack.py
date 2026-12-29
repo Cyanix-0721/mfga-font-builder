@@ -11,6 +11,7 @@ import xml.etree.ElementTree as ET
 import zipfile
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
+from urllib.parse import urlparse
 from xml.sax.saxutils import escape as xml_escape
 
 import requests
@@ -36,7 +37,8 @@ def download_file(url: str, dest: Path, timeout: int = 120) -> Path:
     dest.parent.mkdir(parents=True, exist_ok=True)
     headers = {"User-Agent": "mfga-font-builder/1.0"}
     gh_token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
-    if gh_token and "github.com" in url:
+    host = (urlparse(url).hostname or "").lower()
+    if gh_token and host == "api.github.com":
         headers["Authorization"] = f"Bearer {gh_token}"
 
     logger.info("Downloading %s -> %s", url, dest)
