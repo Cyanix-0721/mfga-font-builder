@@ -22,9 +22,13 @@
 | **MiSans** | 免费商用（小米） | 直接填预设 `misans` |
 | **MiSans L3** | 免费商用（小米） | 生僻字扩展，仅 Regular 单字重，不可单独作主字体；用 `--cjk-fallback misans-l3` 叠加补缺 |
 | **Google Noto Sans CJK SC** | SIL OFL 1.1 开源 | 直接填预设 `noto-sans-cjk-sc`（Android 默认中文） |
+| **Google Noto Serif CJK SC** | SIL OFL 1.1 开源 | 直接填预设 `noto-serif-cjk-sc`（思源宋体简体中文，可变 TTF） |
 | **霞鹜文楷（LXGW WenKai / GB）** | SIL OFL 1.1 开源 | 直接填预设 `lxgw-wenkai` 或 `lxgw-wenkai-gb`（大陆规范字形），静态 3 字重 |
 | **Google Roboto** | Apache 2.0 / OFL 开源 | 直接填预设 `roboto`（Android 默认拉丁/数字） |
-| **Google Sans / Google Sans Flex** | SIL OFL 1.1 开源 | 从 [Google Fonts](https://fonts.google.com/specimen/Google+Sans+Flex) 或 [google/fonts](https://github.com/google/fonts/tree/main/ofl/googlesans) 下载 TTF 放入 `fonts/latin/` |
+| **Google Sans / Google Sans Flex** | SIL OFL 1.1 开源 | 直接填预设 `google-sans` 或 `google-sans-flex`（可变 TTF） |
+| **SN Pro** | SIL OFL 1.1 开源 | 直接填预设 `sn-pro`（类 SF Pro Rounded 圆润无衬线拉丁/数字，可变 TTF） |
+| **Vercel Geist Sans** | SIL OFL 1.1 开源 | 直接填预设 `geist`（现代极简几何无衬线拉丁/数字，可变 TTF） |
+| **Maple Mono** | SIL OFL 1.1 开源 | 直接填预设 `maple-mono`（圆角等宽拉丁/数字，可变 TTF） |
 | **HarmonyOS Sans** | 免费商用（华为，非开源协议） | 从 [华为开发者联盟设计资源页](https://developer.huawei.com/consumer/cn/design/resource-V1/) 下载字体包放入 `fonts/cjk/`（或传直链） |
 
 ## 目录结构
@@ -132,10 +136,10 @@ uv run --with-requirements requirements.txt python scripts/build.py \
 2. 打开仓库的 **Actions** → 选择 **Build Custom MFGA Font Module** → 点击 **Run workflow**。
 3. 在表单中填写参数：
    - `mfga_source` / `custom_mfga_url`：下拉选 `latest-selfuse`（默认，自动拉取上游最新 `MFGA-SELFUSE` 资产）或 `latest`；如需指定 Release `.zip` 直链，填在 `custom_mfga_url`（非空时覆盖下拉框）。
-   - `cjk_source` / `custom_cjk_url`：下拉选预设名（`misans`、`noto-sans-cjk-sc`、`lxgw-wenkai`、`lxgw-wenkai-gb`）、`local`（读取 `fonts/cjk/`）或 `keep`（不替换中文）；如需自定义直链，填在 `custom_cjk_url`。
-   - `cjk_fallback_source` / `custom_cjk_fallback_url`：下拉选 `none`（默认）、`misans-l3`、`noto-sans-cjk-sc`、`misans`、`lxgw-wenkai`、`lxgw-wenkai-gb`、`local`（读取 `fonts/cjk-fallback/`），或填自定义直链；仅补主字体缺失码位，不改主字重。
-   - `latin_source` / `custom_latin_url`：下拉选 `follow-cjk`、预设名（`google-sans-flex`、`google-sans`、`roboto`、`inter`、`misans`、`jetbrains-mono`）、`local` 或 `keep`；如需自定义直链，填在 `custom_latin_url`。
-   - `digits_source` / `custom_digits_url`：下拉选 `follow-latin`、`follow-cjk`、预设名（`google-sans-flex`、`google-sans`、`roboto`、`jetbrains-mono`、`inter`、`misans`）、`local` 或 `keep`；如需自定义直链，填在 `custom_digits_url`。
+   - `cjk_source` / `custom_cjk_url`：下拉选预设名（`misans`、`noto-sans-cjk-sc`、`noto-serif-cjk-sc`、`lxgw-wenkai`、`lxgw-wenkai-gb`）、`local`（读取 `fonts/cjk/`）或 `keep`（不替换中文）；如需自定义直链，填在 `custom_cjk_url`。
+   - `cjk_fallback_source` / `custom_cjk_fallback_url`：下拉选 `none`（默认）、`misans-l3`、`noto-sans-cjk-sc`、`noto-serif-cjk-sc`、`misans`、`lxgw-wenkai`、`lxgw-wenkai-gb`、`local`（读取 `fonts/cjk-fallback/`），或填自定义直链；仅补主字体缺失码位，不改主字重。
+   - `latin_source` / `custom_latin_url`：下拉选 `follow-cjk`、预设名（`google-sans-flex`、`google-sans`、`roboto`、`inter`、`sn-pro`、`geist`、`maple-mono`、`misans`、`jetbrains-mono`）、`local` 或 `keep`；如需自定义直链，填在 `custom_latin_url`。
+   - `digits_source` / `custom_digits_url`：下拉选 `follow-latin`、`follow-cjk`、预设名（`google-sans-flex`、`google-sans`、`roboto`、`jetbrains-mono`、`inter`、`sn-pro`、`geist`、`maple-mono`、`misans`）、`local` 或 `keep`；如需自定义直链，填在 `custom_digits_url`。
    - `prefer_vf`：默认勾选（所选字体源均为 VF 时直接输出真 VF 模块并改写 `fonts.xml`）。
    - `strip_pua`：默认勾选（清理私用区冲突）。
    - `publish_release`：勾选后会自动创建 GitHub Release 并挂载打包好的 `.zip`（默认仅作为 Workflow Artifact 保留）。

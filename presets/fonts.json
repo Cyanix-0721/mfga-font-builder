@@ -20,6 +20,13 @@
     "roles": ["cjk", "cjk-fallback"],
     "prefer_vf": true
   },
+  "noto-serif-cjk-sc": {
+    "description": "Google Noto Serif CJK SC（思源宋体简体中文，SIL OFL 1.1 可变 TTF）",
+    "url": "https://raw.githubusercontent.com/notofonts/noto-cjk/main/Serif/Variable/TTF/NotoSerifCJKsc-VF.ttf",
+    "homepage": "https://github.com/notofonts/noto-cjk",
+    "roles": ["cjk", "cjk-fallback"],
+    "prefer_vf": true
+  },
   "lxgw-wenkai": {
     "description": "霞鹜文楷（LXGW WenKai v1.530，SIL OFL 1.1，Light/Regular/Medium 三静态字重）",
     "url": "https://github.com/lxgw/LxgwWenKai/releases/download/v1.530/lxgw-wenkai-v1.530.zip",
@@ -68,5 +75,26 @@
     "homepage": "https://www.jetbrains.com/lp/mono/",
     "roles": ["latin", "digits"],
     "prefer_vf": false
+  },
+  "sn-pro": {
+    "description": "SN Pro（类 SF Pro Rounded 圆润无衬线拉丁与数字，SIL OFL 1.1 可变 TTF）",
+    "url": "https://github.com/supernotes/sn-pro/releases/download/1.5.0/SN-Pro.zip",
+    "homepage": "https://github.com/supernotes/sn-pro",
+    "roles": ["latin", "digits"],
+    "prefer_vf": true
+  },
+  "geist": {
+    "description": "Vercel Geist Sans（现代极简几何无衬线拉丁与数字，SIL OFL 1.1 可变 TTF）",
+    "url": "https://github.com/vercel/geist-font/releases/download/v1.10.0/geist-font-v1.10.0.zip",
+    "homepage": "https://github.com/vercel/geist-font",
+    "roles": ["latin", "digits"],
+    "prefer_vf": true
+  },
+  "maple-mono": {
+    "description": "Maple Mono（圆角等宽拉丁与数字，SIL OFL 1.1 可变 TTF）",
+    "url": "https://github.com/subframe7536/maple-font/releases/download/v7.9/MapleMono-Variable.zip",
+    "homepage": "https://github.com/subframe7536/maple-font",
+    "roles": ["latin", "digits"],
+    "prefer_vf": true
   }
 }

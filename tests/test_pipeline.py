@@ -480,6 +480,19 @@ class TestDownloadAndWorkflow(unittest.TestCase):
                 if role in item.get("roles", []):
                     self.assertIn(f"- {preset_name}", blocks[block_key])
 
+    def test_new_vf_presets_present_and_prefer_vf(self) -> None:
+        presets = json.loads((REPO_ROOT / "presets" / "fonts.json").read_text(encoding="utf-8"))
+
+        noto_serif = presets["noto-serif-cjk-sc"]
+        self.assertIs(noto_serif["prefer_vf"], True)
+        self.assertEqual(noto_serif["roles"], ["cjk", "cjk-fallback"])
+
+        for name in ("sn-pro", "geist", "maple-mono"):
+            item = presets[name]
+            self.assertIs(item["prefer_vf"], True)
+            self.assertEqual(item["roles"], ["latin", "digits"])
+            self.assertIn("/releases/download/", item["url"])
+
 
 class TestTrueVariableFontMode(unittest.TestCase):
     _MISANS_INSTANCES = [

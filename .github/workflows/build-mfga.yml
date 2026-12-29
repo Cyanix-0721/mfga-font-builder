@@ -24,6 +24,7 @@ on:
         options:
           - misans
           - noto-sans-cjk-sc
+          - noto-serif-cjk-sc
           - lxgw-wenkai
           - lxgw-wenkai-gb
           - local
@@ -42,6 +43,7 @@ on:
           - none
           - misans-l3
           - noto-sans-cjk-sc
+          - noto-serif-cjk-sc
           - misans
           - lxgw-wenkai
           - lxgw-wenkai-gb
@@ -62,6 +64,9 @@ on:
           - google-sans
           - roboto
           - inter
+          - sn-pro
+          - geist
+          - maple-mono
           - misans
           - jetbrains-mono
           - lxgw-wenkai
@@ -86,6 +91,9 @@ on:
           - roboto
           - jetbrains-mono
           - inter
+          - sn-pro
+          - geist
+          - maple-mono
           - misans
           - lxgw-wenkai
           - lxgw-wenkai-gb
