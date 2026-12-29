@@ -429,7 +429,7 @@ def parse_role_vf_axes(
     """Parse global or role-scoped VF axes (e.g. 'ROND=100' or 'latin:ROND=100,opsz=18;digits:ROND=0')."""
     if not spec or not spec.strip():
         return {}, {}
-    valid_roles = {"cjk", "latin", "digits"}
+    valid_roles = {"cjk", "latin", "digits", "mono"}
     global_axes: Dict[str, float] = {}
     role_axes: Dict[str, Dict[str, float]] = {}
 
@@ -1168,17 +1168,66 @@ def prepare_single_vf(
     }
 
 
+def _derive_italic_axes_from_vf(vf_path: Path) -> Optional[Dict[str, float]]:
+    """Derive italic/slant axis coordinate from a single multi-axis VF, or None."""
+    with TTFont(str(vf_path), lazy=True) as font:
+        if "fvar" not in font:
+            return None
+        axes = {axis.axisTag: axis for axis in font["fvar"].axes}
+    if "ital" in axes and float(axes["ital"].maxValue) > float(axes["ital"].defaultValue):
+        return {"ital": float(axes["ital"].maxValue)}
+    if "slnt" in axes and float(axes["slnt"].minValue) < float(axes["slnt"].defaultValue):
+        return {"slnt": max(-12.0, float(axes["slnt"].minValue))}
+    return None
+
+
 def resolve_role_layer(
     role_name: str,
     input_path: Path,
     work_dir: Path,
     custom_axes: Optional[Dict[str, float]] = None,
+    include_italic: bool = False,
 ) -> Tuple[Dict[str, object], Dict[str, object]]:
-    """Resolve an input source into either a VF layer spec or a static-mapped layer spec."""
+    """Resolve an input source into either a VF layer spec or a static-mapped layer spec (with optional italic)."""
     files = collect_font_files(input_path, work_dir / f"extract_{role_name}")
     vf_files = [
         p for p in files if not ITALIC_PATTERN.search(p.stem) and is_variable_font(p)
     ]
+    italic_vfs = [
+        p for p in files if ITALIC_PATTERN.search(p.stem) and is_variable_font(p)
+    ]
+    italic_statics = [
+        p for p in files if ITALIC_PATTERN.search(p.stem) and p not in italic_vfs
+    ]
+
+    def _resolve_italic_spec(primary_vf: Optional[Path]) -> Tuple[Optional[Dict[str, object]], Optional[Dict[str, object]]]:
+        if not include_italic:
+            return None, None
+        if italic_vfs:
+            chosen = sorted(
+                italic_vfs, key=lambda p: (0 if p.suffix.lower() == ".ttf" else 1, len(p.name))
+            )[0]
+            spec: Dict[str, object] = {"kind": "vf", "path": chosen}
+            if custom_axes:
+                spec["custom_axes"] = dict(custom_axes)
+            return spec, {"mode": "variable-font", "source_file": chosen.name}
+        if italic_statics:
+            it_map = pick_best_static_mapping(italic_statics)
+            it_unique = len({p.resolve() for p in it_map.values()})
+            return (
+                {"kind": "static", "weights": it_map},
+                {"mode": "static-layered", "unique_files": it_unique, "weights": {str(w): p.name for w, p in it_map.items()}},
+            )
+        if primary_vf is not None and role_name in {"latin", "digits", "mono"}:
+            derived = _derive_italic_axes_from_vf(primary_vf)
+            if derived:
+                merged_axes = {**(custom_axes or {}), **derived}
+                return (
+                    {"kind": "vf", "path": primary_vf, "custom_axes": merged_axes, "derived_from_axis": True},
+                    {"mode": "variable-derived", "source_file": primary_vf.name, "derived_axes": derived},
+                )
+        return None, None
+
     if vf_files:
         vf_chosen = sorted(
             vf_files, key=lambda p: (0 if p.suffix.lower() == ".ttf" else 1, len(p.name))
@@ -1188,19 +1237,27 @@ def resolve_role_layer(
         if custom_axes:
             layer_spec["custom_axes"] = dict(custom_axes)
             meta["custom_axes"] = dict(custom_axes)
+        it_spec, it_meta = _resolve_italic_spec(vf_chosen)
+        if it_spec is not None:
+            layer_spec["italic"] = it_spec
+            meta["italic"] = it_meta
         return layer_spec, meta
 
-    static_files = [p for p in files if p not in vf_files] or list(files)
+    upright_statics = [p for p in files if p not in italic_vfs and p not in italic_statics]
+    static_files = upright_statics or list(files)
     mapping = pick_best_static_mapping(static_files)
     unique_count = len({p.resolve() for p in mapping.values()})
-    return (
-        {"kind": "static", "weights": mapping},
-        {
-            "mode": "static-layered",
-            "unique_files": unique_count,
-            "weights": {str(w): p.name for w, p in mapping.items()},
-        },
-    )
+    layer_spec = {"kind": "static", "weights": mapping}
+    meta = {
+        "mode": "static-layered",
+        "unique_files": unique_count,
+        "weights": {str(w): p.name for w, p in mapping.items()},
+    }
+    it_spec, it_meta = _resolve_italic_spec(None)
+    if it_spec is not None:
+        layer_spec["italic"] = it_spec
+        meta["italic"] = it_meta
+    return layer_spec, meta
 
 
 def prepare_static_layer(
@@ -1319,11 +1376,13 @@ def _role_layer_key(spec: Optional[Dict[str, object]]) -> Optional[Tuple[object,
     scale_raw = spec.get("scale", 1.0)
     scale_key = "auto" if scale_raw == "auto" else round(float(scale_raw or 1.0), 6)
     y_key = round(float(spec.get("y_offset_pct", 0.0) or 0.0), 6)
+    it_spec = spec.get("italic")
+    it_key = _role_layer_key(it_spec) if isinstance(it_spec, dict) else None
     if spec.get("kind", "vf") == "vf":
         axes_key = tuple(sorted((str(k), round(float(v), 6)) for k, v in (spec.get("custom_axes") or {}).items()))
-        return ("vf", Path(spec["path"]).resolve(), axes_key, scale_key, y_key)
+        return ("vf", Path(spec["path"]).resolve(), axes_key, scale_key, y_key, it_key)
     weights = spec["weights"]
-    return ("static", tuple((w, Path(weights[w]).resolve()) for w in TARGET_WEIGHTS), scale_key, y_key)
+    return ("static", tuple((w, Path(weights[w]).resolve()) for w in TARGET_WEIGHTS), scale_key, y_key, it_key)
 
 
 def _spec_reference_path(spec: Optional[Dict[str, object]]) -> Optional[Path]:
@@ -1333,6 +1392,94 @@ def _spec_reference_path(spec: Optional[Dict[str, object]]) -> Optional[Path]:
         return Path(spec["path"])
     weights = spec.get("weights") or {}
     return Path(weights[400]) if 400 in weights else (Path(next(iter(weights.values()))) if weights else None)
+
+
+def _build_single_layer(
+    role: str,
+    prefix: str,
+    spec: Dict[str, object],
+    out_dir: Path,
+    *,
+    keep_cps: Optional[Set[int]],
+    excl_cps: Optional[Set[int]],
+    scale_val: float,
+    y_off_val: float,
+    align_ratios: Optional[Dict[str, float]],
+) -> Tuple[Dict[str, object], Dict[str, object]]:
+    if spec.get("kind", "vf") == "vf":
+        fname = f"{prefix}-VF.ttf"
+        dst = out_dir / fname
+        meta = prepare_single_vf(
+            Path(spec["path"]),
+            dst,
+            keep_codepoints=keep_cps,
+            exclude_codepoints=excl_cps,
+            custom_axes=spec.get("custom_axes"),
+            scale=scale_val,
+            y_offset_pct=y_off_val,
+            align_metrics_ratios=align_ratios,
+        )
+        min_w, max_w = meta["wght_bounds"]
+        layer_dict: Dict[str, object] = {
+            "kind": "vf",
+            "role": role,
+            "filename": fname,
+            "path": dst,
+            "min_wght": min_w,
+            "max_wght": max_w,
+        }
+        report_dict: Dict[str, object] = {"role": role, "kind": "vf", **meta}
+    else:
+        layer_dict, rep = prepare_static_layer(
+            prefix,
+            spec["weights"],
+            out_dir,
+            keep_codepoints=keep_cps,
+            exclude_codepoints=excl_cps,
+            scale=scale_val,
+            y_offset_pct=y_off_val,
+            align_metrics_ratios=align_ratios,
+        )
+        layer_dict["role"] = role
+        report_dict = {"role": role, **rep}
+
+    it_spec = spec.get("italic")
+    if isinstance(it_spec, dict):
+        it_layer, it_rep = _build_single_layer(
+            role,
+            f"{prefix}-Italic",
+            {**it_spec, "italic": None},
+            out_dir,
+            keep_cps=keep_cps,
+            excl_cps=excl_cps,
+            scale_val=scale_val,
+            y_off_val=y_off_val,
+            align_ratios=align_ratios,
+        )
+        layer_dict["italic"] = it_layer
+        report_dict["italic"] = it_rep
+    return layer_dict, report_dict
+
+
+def build_mono_layer(
+    out_dir: Path,
+    mono_layer: Dict[str, object],
+    strip_pua: bool = True,
+) -> Tuple[Dict[str, object], Dict[str, object]]:
+    """Build standalone monospace layer (with optional italic) for <family name='monospace'>."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    pua_set = expand_ranges(PUA_RANGES) if strip_pua else set()
+    return _build_single_layer(
+        "mono",
+        "CustomMono",
+        mono_layer,
+        out_dir,
+        keep_cps=None,
+        excl_cps=(pua_set or None),
+        scale_val=1.0,
+        y_off_val=0.0,
+        align_ratios=None,
+    )
 
 
 def build_layered_fonts(
@@ -1389,46 +1536,19 @@ def build_layered_fonts(
         scale_val = 1.0 if is_cjk else _resolve_layer_scale(role, spec)
         y_off_val = 0.0 if is_cjk else float(spec.get("y_offset_pct", 0.0) or 0.0)
         align_ratios = None if is_cjk else cjk_metrics_ratios
-
-        if spec.get("kind", "vf") == "vf":
-            fname = f"{prefix}-VF.ttf"
-            dst = out_dir / fname
-            meta = prepare_single_vf(
-                Path(spec["path"]),
-                dst,
-                keep_codepoints=keep_cps,
-                exclude_codepoints=excl_cps,
-                custom_axes=spec.get("custom_axes"),
-                scale=scale_val,
-                y_offset_pct=y_off_val,
-                align_metrics_ratios=align_ratios,
-            )
-            min_w, max_w = meta["wght_bounds"]
-            layers.append(
-                {
-                    "kind": "vf",
-                    "role": role,
-                    "filename": fname,
-                    "path": dst,
-                    "min_wght": min_w,
-                    "max_wght": max_w,
-                }
-            )
-            layer_reports.append({"role": role, "kind": "vf", **meta})
-        else:
-            layer_dict, rep = prepare_static_layer(
-                prefix,
-                spec["weights"],
-                out_dir,
-                keep_codepoints=keep_cps,
-                exclude_codepoints=excl_cps,
-                scale=scale_val,
-                y_offset_pct=y_off_val,
-                align_metrics_ratios=align_ratios,
-            )
-            layer_dict["role"] = role
-            layers.append(layer_dict)
-            layer_reports.append({"role": role, **rep})
+        layer_dict, report_dict = _build_single_layer(
+            role,
+            prefix,
+            spec,
+            out_dir,
+            keep_cps=keep_cps,
+            excl_cps=excl_cps,
+            scale_val=scale_val,
+            y_off_val=y_off_val,
+            align_ratios=align_ratios,
+        )
+        layers.append(layer_dict)
+        layer_reports.append(report_dict)
 
     cjk_key = _role_layer_key(cjk_layer)
     lat_key = _role_layer_key(latin_layer)

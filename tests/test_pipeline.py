@@ -626,7 +626,7 @@ class TestDownloadAndWorkflow(unittest.TestCase):
             elif current_key is not None:
                 blocks[current_key] += line + "\n"
 
-        for key in ("mfga_source", "cjk_source", "cjk_fallback_source", "latin_source", "digits_source"):
+        for key in ("mfga_source", "cjk_source", "cjk_fallback_source", "latin_source", "digits_source", "mono_source"):
             self.assertIn(key, blocks)
             self.assertIn("type: choice", blocks[key])
 
@@ -636,6 +636,7 @@ class TestDownloadAndWorkflow(unittest.TestCase):
             "custom_cjk_fallback_url",
             "custom_latin_url",
             "custom_digits_url",
+            "custom_mono_url",
         ):
             self.assertIn(key, blocks)
             self.assertIn("type: string", blocks[key])
@@ -647,6 +648,7 @@ class TestDownloadAndWorkflow(unittest.TestCase):
             ("cjk-fallback", "cjk_fallback_source"),
             ("latin", "latin_source"),
             ("digits", "digits_source"),
+            ("mono", "mono_source"),
         ):
             for preset_name, item in presets.items():
                 if role in item.get("roles", []):
@@ -662,7 +664,8 @@ class TestDownloadAndWorkflow(unittest.TestCase):
         for name in ("sn-pro", "geist", "maple-mono"):
             item = presets[name]
             self.assertIs(item["prefer_vf"], True)
-            self.assertEqual(item["roles"], ["latin", "digits"])
+            expected_roles = ["latin", "digits", "mono"] if name == "maple-mono" else ["latin", "digits"]
+            self.assertEqual(item["roles"], expected_roles)
             self.assertIn("/releases/download/", item["url"])
 
     def test_presets_no_latest_download_url_and_valid_regexes(self) -> None:
@@ -1561,6 +1564,220 @@ class TestMetricsAndScaling(unittest.TestCase):
             metrics_summary="latin=0.95",
         )
         self.assertIn("Scale: latin=0.95", desc)
+
+
+class TestMonoAndItalic(unittest.TestCase):
+    def _make_base_mfga_with_mono(self, zip_path: Path, work_root: Path) -> Path:
+        src = work_root / "mfga_src"
+        (src / "system" / "fonts").mkdir(parents=True)
+        for w in (200, 400, 700):
+            (src / "system" / "fonts" / f"{w}.ttf").write_bytes(b"static")
+        (src / "module.prop").write_text(
+            "id=MFGA\nname=Old\ndescription=Old\nversion=17.1\n",
+            encoding="utf-8",
+        )
+        (src / "fonts.xml").write_text(
+            '<?xml version="1.0" encoding="utf-8"?>\n'
+            '<familyset version="23">\n'
+            "    <family>\n"
+            + "".join(f'        <font weight="{w}" style="normal">{w}.ttf</font>\n' for w in font_ops.TARGET_WEIGHTS)
+            + "    </family>\n"
+            '    <family name="monospace">\n'
+            '        <font weight="400" style="normal">DroidSansMono.ttf</font>\n'
+            "    </family>\n"
+            '    <alias name="monaco" to="monospace" />\n'
+            '    <family name="serif-monospace">\n'
+            '        <font weight="400" style="normal">CutiveMono.ttf</font>\n'
+            "    </family>\n"
+            "</familyset>\n",
+            encoding="utf-8",
+        )
+        with zipfile.ZipFile(zip_path, "w") as zf:
+            for fp in src.rglob("*"):
+                if fp.is_file():
+                    zf.write(fp, fp.relative_to(src).as_posix())
+        return zip_path
+
+    def test_mono_vf_and_italic_replaces_monospace_family_in_fonts_xml(self) -> None:
+        from PIL import Image
+
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            mono_dir = d / "mono"
+            mono_dir.mkdir()
+            _write_test_vf(mono_dir / "MapleMono[wght].ttf", [0x41, 0x30, 0x20, 0x3D])
+            _write_test_vf(mono_dir / "MapleMono-Italic[wght].ttf", [0x41, 0x30, 0x20, 0x3D])
+
+            lat_vf = d / "Lat-VF.ttf"
+            _write_test_vf(lat_vf, [0x41, 0x30])
+
+            mono_spec, mono_meta = font_ops.resolve_role_layer(
+                "mono", mono_dir, d / "work", include_italic=True
+            )
+            self.assertIn("italic", mono_spec)
+            self.assertEqual(mono_meta["italic"]["source_file"], "MapleMono-Italic[wght].ttf")
+
+            mono_layer, _ = font_ops.build_mono_layer(d / "built", mono_spec)
+            lat_spec, _ = font_ops.resolve_role_layer("latin", lat_vf, d / "work")
+            layers, _ = font_ops.build_layered_fonts(
+                d / "built", cjk_layer=None, latin_layer=lat_spec, digits_layer=lat_spec
+            )
+
+            mfga_zip = self._make_base_mfga_with_mono(d / "mfga.zip", d)
+            out_zip = d / "out.zip"
+            pack = mfga_pack.inject_layered_fonts_and_pack(
+                mfga_zip=mfga_zip,
+                layers=layers,
+                output_zip=out_zip,
+                work_dir=d / "pack_work",
+                module_name="MFGA Mono Test",
+                replace_cjk=False,
+                mono_layer=mono_layer,
+            )
+            self.assertEqual(pack["monospace"]["action"], "replaced")
+            with zipfile.ZipFile(out_zip) as zf:
+                names = set(zf.namelist())
+                self.assertIn("system/fonts/CustomMono-VF.ttf", names)
+                self.assertIn("system/fonts/CustomMono-Italic-VF.ttf", names)
+                xml_text = zf.read("fonts.xml").decode("utf-8")
+
+            root = ET.fromstring(xml_text)
+            mono_fam = [f for f in root.findall("family") if f.get("name") == "monospace"][0]
+            normal_fonts = mono_fam.findall("font[@style='normal']")
+            italic_fonts = mono_fam.findall("font[@style='italic']")
+            self.assertEqual(len(normal_fonts), 9)
+            self.assertEqual(len(italic_fonts), 9)
+            self.assertEqual(normal_fonts[0].text.strip().splitlines()[0].strip(), "CustomMono-VF.ttf")
+            self.assertEqual(italic_fonts[0].text.strip().splitlines()[0].strip(), "CustomMono-Italic-VF.ttf")
+            serif_mono = [f for f in root.findall("family") if f.get("name") == "serif-monospace"][0]
+            self.assertEqual(serif_mono.find("font").text.strip(), "CutiveMono.ttf")
+
+            preview_png = d / "preview_mono.png"
+            prev = font_preview.generate_preview_image(
+                preview_png,
+                mode="variable-font",
+                module_name="MFGA Mono Test",
+                inputs_summary={"cjk": "keep", "latin": "lat", "digits": "follow-latin", "mono": "Maple Mono"},
+                vf_layers=layers,
+                mono_layer=mono_layer,
+            )
+            self.assertTrue(prev["generated"])
+            with Image.open(preview_png) as im:
+                self.assertEqual(im.width, 1440)
+                self.assertGreater(im.height, 1400)
+
+    def test_mono_static_works_in_legacy_static_mode(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            built = d / "built"
+            built.mkdir()
+            for w in font_ops.TARGET_WEIGHTS:
+                _write_test_font(built / f"{w}.ttf", [0x4E00, 0x41], w)
+
+            mono_dir = d / "mono_static"
+            mono_dir.mkdir()
+            _write_test_font(mono_dir / "JBMono-Regular.ttf", [0x41, 0x30], 400)
+            _write_test_font(mono_dir / "JBMono-Bold.ttf", [0x41, 0x30], 700)
+            _write_test_font(mono_dir / "JBMono-Italic.ttf", [0x41, 0x30], 400)
+
+            mono_spec, _ = font_ops.resolve_role_layer(
+                "mono", mono_dir, d / "work", include_italic=True
+            )
+            mono_layer, _ = font_ops.build_mono_layer(built, mono_spec)
+            mfga_zip = self._make_base_mfga_with_mono(d / "mfga.zip", d)
+            out_zip = d / "out_static.zip"
+            pack = mfga_pack.inject_fonts_and_pack(
+                mfga_zip=mfga_zip,
+                built_fonts_dir=built,
+                output_zip=out_zip,
+                work_dir=d / "pack_work",
+                module_name="MFGA Legacy Mono",
+                mono_layer=mono_layer,
+            )
+            self.assertEqual(pack["monospace"]["action"], "replaced")
+            with zipfile.ZipFile(out_zip) as zf:
+                names = set(zf.namelist())
+                self.assertIn("system/fonts/CustomMono-400.ttf", names)
+                self.assertIn("system/fonts/CustomMono-700.ttf", names)
+                self.assertIn("system/fonts/CustomMono-Italic-400.ttf", names)
+                xml_text = zf.read("fonts.xml").decode("utf-8")
+            root = ET.fromstring(xml_text)
+            mono_fam = [f for f in root.findall("family") if f.get("name") == "monospace"][0]
+            self.assertEqual(len(mono_fam.findall("font[@style='italic']")), 9)
+
+    def test_italic_derived_from_slnt_and_ital_vf_axis_when_no_separate_file(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            lat_vf = d / "FlexSlnt-VF.ttf"
+            _write_test_vf(
+                lat_vf,
+                [0x41, 0x30],
+                extra_axes=[("slnt", -10.0, 0.0, 0.0)],
+                extra_axis_deltas={"slnt": (45, 0)},
+            )
+            cjk_vf = d / "CJKSlnt-VF.ttf"
+            _write_test_vf(
+                cjk_vf,
+                [0x4E00, 0x41],
+                extra_axes=[("slnt", -10.0, 0.0, 0.0)],
+                extra_axis_deltas={"slnt": (45, 0)},
+            )
+
+            lat_spec_on, _ = font_ops.resolve_role_layer("latin", lat_vf, d / "w1", include_italic=True)
+            lat_spec_off, _ = font_ops.resolve_role_layer("latin", lat_vf, d / "w2", include_italic=False)
+            cjk_spec, _ = font_ops.resolve_role_layer("cjk", cjk_vf, d / "w3", include_italic=True)
+            self.assertIn("italic", lat_spec_on)
+            self.assertNotIn("italic", lat_spec_off)
+            self.assertNotIn("italic", cjk_spec)
+
+            layers, _ = font_ops.build_layered_fonts(
+                d / "built", cjk_layer=cjk_spec, latin_layer=lat_spec_on, digits_layer=lat_spec_on
+            )
+            lat_layer = layers[0]
+            self.assertIn("italic", lat_layer)
+            self.assertEqual(lat_layer["italic"]["filename"], "CustomLatin-Italic-VF.ttf")
+            with TTFont(str(lat_layer["path"])) as f_norm, TTFont(str(lat_layer["italic"]["path"])) as f_it:
+                inorm = instantiateVariableFont(f_norm, {"wght": 400.0}, inplace=False)
+                iit = instantiateVariableFont(f_it, {"wght": 400.0}, inplace=False)
+                gn = inorm.getBestCmap()[0x41]
+                x0 = [pt[0] for pt in inorm["glyf"][gn].getCoordinates(inorm["glyf"])[0]]
+                x1 = [pt[0] for pt in iit["glyf"][gn].getCoordinates(iit["glyf"])[0]]
+                self.assertEqual(max(abs(b - a) for a, b in zip(x0, x1)), 45)
+
+    def test_separate_italic_file_preferred_over_axis_derivation(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            font_dir = d / "fam"
+            font_dir.mkdir()
+            _write_test_vf(
+                font_dir / "Inter[slnt,wght].ttf",
+                [0x41, 0x30],
+                extra_axes=[("slnt", -10.0, 0.0, 0.0)],
+            )
+            _write_test_vf(font_dir / "Inter-Italic[wght].ttf", [0x41, 0x30])
+            spec, meta = font_ops.resolve_role_layer("latin", font_dir, d / "work", include_italic=True)
+            self.assertEqual(spec["italic"]["path"].name, "Inter-Italic[wght].ttf")
+            self.assertEqual(meta["italic"]["mode"], "variable-font")
+
+    def test_workflow_mono_and_italic_inputs_under_limit_and_description(self) -> None:
+        wf_text = (REPO_ROOT / ".github" / "workflows" / "build-mfga.yml").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("mono_source:", wf_text)
+        self.assertIn("custom_mono_url:", wf_text)
+        self.assertIn("include_italic:", wf_text)
+        self.assertIn("--mono", wf_text)
+        self.assertIn("--no-italic", wf_text)
+        desc = build_cli.build_module_description(
+            build_mode="variable-font",
+            cjk_label="MiSans",
+            cjk_fallback_label=None,
+            latin_label="Google Sans Flex",
+            digits_label="Google Sans Flex",
+            mfga_version="1717180006",
+            mono_label="Maple Mono",
+        )
+        self.assertIn("Mono: Maple Mono", desc)
 
 
 class TestTrueVariableFontMode(unittest.TestCase):

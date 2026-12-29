@@ -25,7 +25,7 @@ Automated builder that replaces primary fonts (`100.ttf`–`900.ttf`) inside ups
 - **Immutable preset URLs & dynamic latest resolution**: prefer pinned release archives (`releases/download/<tag>/...`) over mutable branch paths whose filenames embed variation axes (e.g. `google/fonts/main/...[axes].ttf`) or `/releases/latest/download/<versioned-filename>` URLs. For GitHub Releases presets, pair `github_repo` + exact `asset_regex` with the pinned `url` fallback (`resolve_preset_download_url` in `scripts/mfga_pack.py`). `scripts/check_presets.py` and `.github/workflows/check-presets.yml` verify all preset URLs and latest rules weekly.
 - **GitHub token scope**: attach `Authorization: Bearer $GITHUB_TOKEN` only when `urlparse(url).hostname == "api.github.com"`. Sending a repo-scoped Actions `GITHUB_TOKEN` to public `github.com/.../releases/download/...` URLs returns HTTP 401/404.
 - **Update safety**: strip `updateJson` from `module.prop` by default (`--keep-update-json` overrides) so upstream MFGA updates do not overwrite custom fonts.
-- **Font licensing**: keep commercial or non-redistributable fonts (e.g. HarmonyOS Sans, Tsukushi A Round Gothic) out of git; supply them locally via `fonts/{cjk,cjk-fallback,latin,digits}/` and `local`.
+- **Font licensing**: keep commercial or non-redistributable fonts (e.g. HarmonyOS Sans, Tsukushi A Round Gothic) out of git; supply them locally via `fonts/{cjk,cjk-fallback,latin,digits,mono}/` and `local`.
 
 ## Context Pointers
 

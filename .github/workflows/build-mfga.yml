@@ -104,6 +104,21 @@ on:
         required: false
         default: ""
         type: string
+      mono_source:
+        description: "独立等宽字体预设（替换 fonts.xml monospace，不影响正文；local 读取 fonts/mono）"
+        required: false
+        default: "keep"
+        type: choice
+        options:
+          - keep
+          - maple-mono
+          - jetbrains-mono
+          - local
+      custom_mono_url:
+        description: "自定义等宽字体直链 URL（选填，填写后覆盖 mono_source）"
+        required: false
+        default: ""
+        type: string
       module_name:
         description: "模块显示名称（留空或填 auto 时按所选字体自动生成）"
         required: false
@@ -129,6 +144,11 @@ on:
         required: false
         default: ""
         type: string
+      include_italic:
+        description: "自动挂载真斜体（优先自带斜体文件，否则对含 ital/slnt 轴的英数/等宽 VF 派生斜体）"
+        required: false
+        default: true
+        type: boolean
       strip_pua:
         description: "自动清理主字体 PUA 私用区码位（推荐勾选，避免覆盖 MFGA 图标）"
         required: false
@@ -175,12 +195,15 @@ jobs:
           CUSTOM_LATIN_URL: ${{ inputs.custom_latin_url }}
           DIGITS_SOURCE: ${{ inputs.digits_source }}
           CUSTOM_DIGITS_URL: ${{ inputs.custom_digits_url }}
+          MONO_SOURCE: ${{ inputs.mono_source }}
+          CUSTOM_MONO_URL: ${{ inputs.custom_mono_url }}
           MODULE_NAME: ${{ inputs.module_name }}
           STRIP_PUA: ${{ inputs.strip_pua }}
           PREFER_VF: ${{ inputs.prefer_vf }}
           VF_AXES: ${{ inputs.vf_axes }}
           ALIGN_METRICS: ${{ inputs.align_metrics }}
           METRICS_ADJUST: ${{ inputs.metrics_adjust }}
+          INCLUDE_ITALIC: ${{ inputs.include_italic }}
           DIGITS_INCLUDE_PUNCT: ${{ inputs.digits_include_punct }}
           CJK_FALLBACK_SOURCE: ${{ inputs.cjk_fallback_source }}
           CUSTOM_CJK_FALLBACK_URL: ${{ inputs.custom_cjk_fallback_url }}
@@ -190,6 +213,7 @@ jobs:
           CJK_VAL="$(trim "$CUSTOM_CJK_URL")";       CJK_VAL="${CJK_VAL:-$CJK_SOURCE}"
           LATIN_VAL="$(trim "$CUSTOM_LATIN_URL")";   LATIN_VAL="${LATIN_VAL:-$LATIN_SOURCE}"
           DIGITS_VAL="$(trim "$CUSTOM_DIGITS_URL")"; DIGITS_VAL="${DIGITS_VAL:-$DIGITS_SOURCE}"
+          MONO_VAL="$(trim "$CUSTOM_MONO_URL")";     MONO_VAL="${MONO_VAL:-$MONO_SOURCE}"
           CJK_FALLBACK_VAL="$(trim "$CUSTOM_CJK_FALLBACK_URL")"; CJK_FALLBACK_VAL="${CJK_FALLBACK_VAL:-$CJK_FALLBACK_SOURCE}"
           MODULE_NAME_VAL="$(trim "$MODULE_NAME")";  MODULE_NAME_VAL="${MODULE_NAME_VAL:-auto}"
           args=(
@@ -197,6 +221,7 @@ jobs:
             --cjk "$CJK_VAL"
             --latin "$LATIN_VAL"
             --digits "$DIGITS_VAL"
+            --mono "$MONO_VAL"
             --module-name "$MODULE_NAME_VAL"
             --output-dir dist
             --clean
@@ -217,6 +242,9 @@ jobs:
           METRICS_ADJUST_VAL="$(trim "$METRICS_ADJUST")"
           if [ -n "$METRICS_ADJUST_VAL" ]; then
             args+=(--metrics-adjust "$METRICS_ADJUST_VAL")
+          fi
+          if [ "$INCLUDE_ITALIC" = "false" ]; then
+            args+=(--no-italic)
           fi
           if [ "$DIGITS_INCLUDE_PUNCT" = "true" ]; then
             args+=(--digits-include-punct)

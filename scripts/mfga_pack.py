@@ -419,6 +419,7 @@ def inject_fonts_and_pack(
     fallback_font: Optional[Path] = None,
     fallback_filename: str = "CustomCJK-Fallback.ttf",
     module_description: Optional[str] = None,
+    mono_layer: Optional[Dict[str, object]] = None,
 ) -> Dict[str, object]:
     """Extract MFGA base zip, replace 100..900.ttf, validate, and repackage flashable zip."""
     extract_dir = work_dir / "mfga_unpacked"
@@ -457,6 +458,18 @@ def inject_fonts_and_pack(
         fallback_result = add_fallback_family_to_fonts_xml(module_root, fallback_filename)
         fallback_result["file"] = str(fb_dst.relative_to(module_root))
 
+    mono_result: Optional[Dict[str, object]] = None
+    if mono_layer is not None:
+        mono_installed, mono_vf_installed = _install_layer_files(
+            mono_layer, target_font_dir, module_root
+        )
+        mono_xml = patch_fonts_xml_for_mono(module_root, mono_layer)
+        mono_result = {
+            **mono_xml,
+            "installed_files": mono_installed,
+            "installed_vf_files": mono_vf_installed,
+        }
+
     prop_meta = patch_module_prop(
         module_root,
         module_name=module_name,
@@ -489,6 +502,7 @@ def inject_fonts_and_pack(
         "target_font_dir": str(target_font_dir.relative_to(module_root)),
         "replaced_files": replaced,
         "fallback": fallback_result,
+        "monospace": mono_result,
         "xml_validated": xml_checked,
         "module_prop": prop_meta,
     }
@@ -518,26 +532,132 @@ def _render_vf_family_xml(
     return "\n".join(lines)
 
 
+def _render_layer_font_entries(
+    layer: Dict[str, object],
+    *,
+    style: str,
+    indent: str = "    ",
+) -> List[str]:
+    entries: List[str] = []
+    if layer.get("kind", "vf") == "vf":
+        fn = xml_escape(str(layer["filename"]))
+        min_wght = float(layer["min_wght"])
+        max_wght = float(layer["max_wght"])
+        for w in TARGET_WEIGHTS:
+            clamped = max(min_wght, min(max_wght, float(w)))
+            entries.append(f'{indent}    <font weight="{w}" style="{style}">{fn}')
+            entries.append(f'{indent}        <axis tag="wght" stylevalue="{_format_axis_value(clamped)}" />')
+            entries.append(f"{indent}    </font>")
+    else:
+        weight_map = layer["weight_map"]
+        for w in TARGET_WEIGHTS:
+            fn = xml_escape(str(weight_map[w]))
+            entries.append(f'{indent}    <font weight="{w}" style="{style}">{fn}</font>')
+    return entries
+
+
 def _render_layer_family_xml(
     open_tag: str,
     layer: Dict[str, object],
     indent: str = "    ",
 ) -> str:
-    if layer.get("kind", "vf") == "vf":
-        return _render_vf_family_xml(
-            open_tag,
-            str(layer["filename"]),
-            float(layer["min_wght"]),
-            float(layer["max_wght"]),
-            indent=indent,
-        )
-    weight_map = layer["weight_map"]
     lines = [f"{indent}{open_tag}"]
-    for w in TARGET_WEIGHTS:
-        fn = xml_escape(str(weight_map[w]))
-        lines.append(f'{indent}    <font weight="{w}" style="normal">{fn}</font>')
+    lines.extend(_render_layer_font_entries(layer, style="normal", indent=indent))
+    italic_layer = layer.get("italic")
+    if isinstance(italic_layer, dict):
+        lines.extend(_render_layer_font_entries(italic_layer, style="italic", indent=indent))
     lines.append(f"{indent}</family>")
     return "\n".join(lines)
+
+
+def _install_layer_files(
+    layer: Dict[str, object],
+    target_font_dir: Path,
+    module_root: Path,
+) -> Tuple[List[str], List[str]]:
+    """Validate and copy a layer's normal (and optional italic) font files into target_font_dir."""
+    installed: List[str] = []
+    installed_vf: List[str] = []
+    if layer.get("kind", "vf") == "vf":
+        src = Path(layer["path"])
+        fname = str(layer["filename"])
+        if not src.is_file():
+            raise FileNotFoundError(f"Missing generated VF font: {src}")
+        with TTFont(str(src), lazy=True) as f:
+            if "cmap" not in f or "head" not in f or "fvar" not in f:
+                raise ValueError(f"Invalid variable font tables in {src}")
+        dst = target_font_dir / fname
+        shutil.copy2(src, dst)
+        rel_str = str(dst.relative_to(module_root))
+        installed.append(rel_str)
+        installed_vf.append(rel_str)
+    else:
+        for item in layer.get("files", []):
+            src = Path(item["path"])
+            fname = str(item["filename"])
+            if not src.is_file():
+                raise FileNotFoundError(f"Missing generated static layer font: {src}")
+            with TTFont(str(src), lazy=True) as f:
+                if "cmap" not in f or "head" not in f:
+                    raise ValueError(f"Invalid font tables in {src}")
+            dst = target_font_dir / fname
+            shutil.copy2(src, dst)
+            installed.append(str(dst.relative_to(module_root)))
+
+    italic_layer = layer.get("italic")
+    if isinstance(italic_layer, dict):
+        it_inst, it_vf = _install_layer_files(italic_layer, target_font_dir, module_root)
+        installed.extend(it_inst)
+        installed_vf.extend(it_vf)
+    return installed, installed_vf
+
+
+def _collect_layer_filenames(layer: Dict[str, object]) -> List[str]:
+    names: List[str] = []
+    if layer.get("kind", "vf") == "vf":
+        names.append(str(layer["filename"]))
+    else:
+        names.extend(str(f["filename"]) for f in layer.get("files", []))
+    italic_layer = layer.get("italic")
+    if isinstance(italic_layer, dict):
+        names.extend(_collect_layer_filenames(italic_layer))
+    return names
+
+
+def patch_fonts_xml_for_mono(
+    module_root: Path,
+    mono_layer: Dict[str, object],
+) -> Dict[str, object]:
+    """Replace <family name='monospace'> (or append before </familyset>) without touching serif-monospace."""
+    xml_path = _find_fonts_xml(module_root)
+    text = xml_path.read_text(encoding="utf-8")
+    rel = str(xml_path.relative_to(module_root))
+
+    mono_re = re.compile(
+        r'(?P<indent>[ \t]*)<family\b[^>]*\bname\s*=\s*"monospace"[^>]*>[\s\S]*?</family>'
+    )
+    match = mono_re.search(text)
+    if match:
+        indent = match.group("indent")
+        replacement = _render_layer_family_xml('<family name="monospace">', mono_layer, indent=indent)
+        new_text = text[: match.start()] + replacement + text[match.end() :]
+        action = "replaced"
+    else:
+        end_matches = list(re.finditer(r"</\s*familyset\s*>", text))
+        if not end_matches:
+            raise ValueError("fonts.xml 中未找到 </familyset> 结束标签")
+        m_end = end_matches[-1]
+        node = _render_layer_family_xml('<family name="monospace">', mono_layer, indent="    ") + "\n"
+        new_text = text[: m_end.start()] + node + text[m_end.start() :]
+        action = "appended"
+
+    xml_path.write_text(new_text, encoding="utf-8")
+    ET.parse(str(xml_path))
+    return {
+        "fonts_xml": rel,
+        "action": action,
+        "layers": _collect_layer_filenames(mono_layer),
+    }
 
 
 def patch_fonts_xml_for_layers(
@@ -597,10 +717,7 @@ def patch_fonts_xml_for_layers(
     ET.parse(str(xml_path))
     layer_names: List[str] = []
     for layer in layers:
-        if layer.get("kind", "vf") == "vf":
-            layer_names.append(str(layer["filename"]))
-        else:
-            layer_names.extend(str(f["filename"]) for f in layer.get("files", []))
+        layer_names.extend(_collect_layer_filenames(layer))
     return {
         "fonts_xml": rel,
         "blocks_rewritten": rewritten,
@@ -629,6 +746,7 @@ def inject_layered_fonts_and_pack(
     fallback_filename: str = "CustomCJK-Fallback.ttf",
     replace_cjk: bool = True,
     module_description: Optional[str] = None,
+    mono_layer: Optional[Dict[str, object]] = None,
 ) -> Dict[str, object]:
     """Extract MFGA base zip, install VF/static layers, rewrite fonts.xml, remove static weights, and pack."""
     extract_dir = work_dir / "mfga_unpacked"
@@ -649,31 +767,9 @@ def inject_layered_fonts_and_pack(
     installed: List[str] = []
     installed_vf: List[str] = []
     for layer in layers:
-        if layer.get("kind", "vf") == "vf":
-            src = Path(layer["path"])
-            fname = str(layer["filename"])
-            if not src.is_file():
-                raise FileNotFoundError(f"Missing generated VF font: {src}")
-            with TTFont(str(src), lazy=True) as f:
-                if "cmap" not in f or "head" not in f or "fvar" not in f:
-                    raise ValueError(f"Invalid variable font tables in {src}")
-            dst = target_font_dir / fname
-            shutil.copy2(src, dst)
-            rel_str = str(dst.relative_to(module_root))
-            installed.append(rel_str)
-            installed_vf.append(rel_str)
-        else:
-            for item in layer.get("files", []):
-                src = Path(item["path"])
-                fname = str(item["filename"])
-                if not src.is_file():
-                    raise FileNotFoundError(f"Missing generated static layer font: {src}")
-                with TTFont(str(src), lazy=True) as f:
-                    if "cmap" not in f or "head" not in f:
-                        raise ValueError(f"Invalid font tables in {src}")
-                dst = target_font_dir / fname
-                shutil.copy2(src, dst)
-                installed.append(str(dst.relative_to(module_root)))
+        l_inst, l_vf = _install_layer_files(layer, target_font_dir, module_root)
+        installed.extend(l_inst)
+        installed_vf.extend(l_vf)
 
     removed_static: List[str] = []
     if replace_cjk:
@@ -684,6 +780,18 @@ def inject_layered_fonts_and_pack(
                 static_p.unlink()
 
     xml_layer_report = patch_fonts_xml_for_layers(module_root, layers, replace_cjk=replace_cjk)
+
+    mono_result: Optional[Dict[str, object]] = None
+    if mono_layer is not None:
+        m_inst, m_vf = _install_layer_files(mono_layer, target_font_dir, module_root)
+        installed.extend(m_inst)
+        installed_vf.extend(m_vf)
+        mono_xml = patch_fonts_xml_for_mono(module_root, mono_layer)
+        mono_result = {
+            **mono_xml,
+            "installed_files": m_inst,
+            "installed_vf_files": m_vf,
+        }
 
     fallback_result: Optional[Dict[str, object]] = None
     if fallback_font is not None:
@@ -726,6 +834,7 @@ def inject_layered_fonts_and_pack(
         "removed_static_files": removed_static,
         "fonts_xml_vf_patch": xml_layer_report,
         "fallback": fallback_result,
+        "monospace": mono_result,
         "xml_validated": xml_checked,
         "module_prop": prop_meta,
     }

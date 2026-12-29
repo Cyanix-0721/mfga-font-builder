@@ -96,7 +96,7 @@
     "github_repo": "JetBrains/JetBrainsMono",
     "asset_regex": "^JetBrainsMono-[0-9.]+\\.zip$",
     "homepage": "https://www.jetbrains.com/lp/mono/",
-    "roles": ["latin", "digits"],
+    "roles": ["latin", "digits", "mono"],
     "prefer_vf": false
   },
   "sn-pro": {
@@ -126,7 +126,7 @@
     "github_repo": "subframe7536/maple-font",
     "asset_regex": "^MapleMono-Variable\\.zip$",
     "homepage": "https://github.com/subframe7536/maple-font",
-    "roles": ["latin", "digits"],
+    "roles": ["latin", "digits", "mono"],
     "prefer_vf": true
   }
 }

@@ -282,6 +282,9 @@ def _build_subtitle_lines(
     fb = inputs_summary.get("cjk_fallback")
     if fb and str(fb).lower() not in {"none", "keep", ""}:
         parts.append(f"Fallback: {fb}")
+    mono = inputs_summary.get("mono")
+    if mono and str(mono).lower() not in {"none", "keep", ""}:
+        parts.append(f"Mono: {mono}")
     vf_axes = inputs_summary.get("vf_axes")
     if vf_axes and str(vf_axes).strip():
         parts.append(f"Axes: {vf_axes}")
@@ -336,6 +339,7 @@ def generate_preview_image(
     static_weight_fonts: Optional[Dict[int, Path]] = None,
     fallback_font: Optional[Path] = None,
     extra_fallback_fonts: Sequence[Path] = (),
+    mono_layer: Optional[Dict[str, object]] = None,
     width: int = 1440,
 ) -> Dict[str, object]:
     """Render a specimen PNG showing weights 100-900, light/dark samples, and CJK fallback."""
@@ -386,6 +390,22 @@ def generate_preview_image(
     specimen_card_h = 204
     specimen_gap = 18
 
+    italic_layers = [
+        layer["italic"]
+        for layer in (vf_layers or [])
+        if isinstance(layer.get("italic"), dict)
+    ]
+    has_italic_card = bool(italic_layers)
+    italic_card_h = 136 if has_italic_card else 0
+
+    has_mono_card = mono_layer is not None
+    mono_italic = (
+        mono_layer["italic"]
+        if mono_layer is not None and isinstance(mono_layer.get("italic"), dict)
+        else None
+    )
+    mono_card_h = (132 if mono_italic is not None else 88) if has_mono_card else 0
+
     fallback_lines: List[str] = []
     if fallback_chars:
         fallback_lines.append("  ".join(fallback_chars[:12]))
@@ -405,6 +425,8 @@ def generate_preview_image(
         + specimen_card_h
         + specimen_gap
         + specimen_card_h
+        + (section_gap + 26 + label_gap + italic_card_h if has_italic_card else 0)
+        + (section_gap + 26 + label_gap + mono_card_h if has_mono_card else 0)
         + (section_gap + 26 + label_gap + fallback_card_h if fallback_lines else 0)
         + margin
     )
@@ -518,6 +540,86 @@ def generate_preview_image(
             para_y += 38
         y += specimen_card_h + specimen_gap
     y -= specimen_gap
+
+    # Optional Italic specimen card
+    if has_italic_card:
+        y += section_gap
+        draw.text((margin, y + 18), "ITALIC SPECIMEN", font=ui_section, fill=(71, 85, 105), anchor="ls")
+        y += 26 + label_gap
+        draw.rounded_rectangle(
+            [margin, y, margin + card_w, y + italic_card_h],
+            radius=16,
+            fill=(255, 255, 255),
+            outline=(226, 232, 240),
+            width=2,
+        )
+        it_renderer = LayeredFontRenderer(
+            mode="hybrid-layered",
+            vf_layers=italic_layers,
+            fallback_fonts=fallbacks_chain,
+        )
+        it_renderer.draw_mixed_text(
+            draw,
+            (margin + inner_pad, y + 54),
+            "400 Italic: The quick brown fox jumps over 0123456789 lazy dogs.",
+            weight=400,
+            size=26,
+            fill=(15, 23, 42),
+            max_width=float(card_w - inner_pad * 2),
+        )
+        it_renderer.draw_mixed_text(
+            draw,
+            (margin + inner_pad, y + 102),
+            "700 Italic: Emphasized typography with true slant/italic glyphs!",
+            weight=700,
+            size=26,
+            fill=(15, 23, 42),
+            max_width=float(card_w - inner_pad * 2),
+        )
+        y += italic_card_h
+
+    # Optional Monospace sample card
+    if has_mono_card:
+        y += section_gap
+        draw.text((margin, y + 18), "MONOSPACE SAMPLE", font=ui_section, fill=(71, 85, 105), anchor="ls")
+        y += 26 + label_gap
+        draw.rounded_rectangle(
+            [margin, y, margin + card_w, y + mono_card_h],
+            radius=16,
+            fill=(255, 255, 255),
+            outline=(226, 232, 240),
+            width=2,
+        )
+        mono_renderer = LayeredFontRenderer(
+            mode="hybrid-layered",
+            vf_layers=[mono_layer],
+            fallback_fonts=fallbacks_chain,
+        )
+        mono_renderer.draw_mixed_text(
+            draw,
+            (margin + inner_pad, y + 54),
+            'const mfga = (wght: 400..900) => "0O1lI != === -> {}[]";',
+            weight=400,
+            size=25,
+            fill=(15, 23, 42),
+            max_width=float(card_w - inner_pad * 2),
+        )
+        if mono_italic is not None:
+            mono_it_renderer = LayeredFontRenderer(
+                mode="hybrid-layered",
+                vf_layers=[mono_italic],
+                fallback_fonts=fallbacks_chain,
+            )
+            mono_it_renderer.draw_mixed_text(
+                draw,
+                (margin + inner_pad, y + 100),
+                "// True Italic monospace: 0123456789 abcdefgh",
+                weight=400,
+                size=24,
+                fill=(71, 85, 105),
+                max_width=float(card_w - inner_pad * 2),
+            )
+        y += mono_card_h
 
     # Section 3: Optional CJK fallback sample
     if fallback_lines:

@@ -140,6 +140,8 @@ uv run --with-requirements requirements.txt python scripts/build.py \
    - `cjk_fallback_source` / `custom_cjk_fallback_url`：下拉选 `none`（默认）、`misans-l3`、`noto-sans-cjk-sc`、`noto-serif-cjk-sc`、`misans`、`lxgw-wenkai`、`lxgw-wenkai-gb`、`local`（读取 `fonts/cjk-fallback/`），或填自定义直链；仅补主字体缺失码位，不改主字重。
    - `latin_source` / `custom_latin_url`：下拉选 `follow-cjk`、预设名（`google-sans-flex`、`google-sans`、`roboto`、`inter`、`sn-pro`、`geist`、`maple-mono`、`misans`、`jetbrains-mono`）、`local` 或 `keep`；如需自定义直链，填在 `custom_latin_url`。
    - `digits_source` / `custom_digits_url`：下拉选 `follow-latin`、`follow-cjk`、预设名（`google-sans-flex`、`google-sans`、`roboto`、`jetbrains-mono`、`inter`、`sn-pro`、`geist`、`maple-mono`、`misans`）、`local` 或 `keep`；如需自定义直链，填在 `custom_digits_url`。
+   - `mono_source` / `custom_mono_url`：选填独立等宽字体位（`keep`、`maple-mono`、`jetbrains-mono`、`local` 读取 `fonts/mono/` 或自定义直链），精准替换 `fonts.xml` 的 `monospace` 家族，不影响正文。
+   - `include_italic`：默认勾选，优先挂载字体包自带的独立斜体文件，否则对含 `ital`/`slnt` 轴的英数/等宽 VF 自动派生真斜体。
    - `module_name`：留空或填 `auto`（默认）时按所选字体组合自动生成（如 `MFGA MiSans + MiSans L3 + Google Sans Flex`），也可手动填写自定义名称；构建摘要会同步写入 `module.prop` 的 `description`。
    - `prefer_vf`：默认勾选（所选字体源均为 VF 时直接输出真 VF 模块并改写 `fonts.xml`）。
    - `vf_axes`：选填，自定义非 `wght` 可变轴坐标（如给 `google-sans-flex` 开圆角填 `ROND=100`，或按角色写 `latin:ROND=100;digits:ROND=0`；不含该轴的字体会自动忽略）。
@@ -157,6 +159,8 @@ uv run --with-requirements requirements.txt python scripts/build.py \
 | `--cjk-fallback` | 无 | 可选中文回落补缺来源（如 `misans-l3`、`noto-sans-cjk-sc`、`misans`、`local` 读取 `fonts/cjk-fallback/`、本地路径或直链 URL）；仅取 400 单字重补主字体缺失码位，不改主字重 |
 | `--latin` | `follow-cjk` | `follow-cjk`、预设名、`local`、本地路径或直链 URL |
 | `--digits` | `follow-latin` | `follow-latin`、预设名、`local`、本地路径或直链 URL |
+| `--mono` | `keep` | 可选独立等宽字体位（`keep`、`maple-mono`、`jetbrains-mono`、`local` 读取 `fonts/mono/`、本地路径或直链 URL）；替换 `fonts.xml` 的 `<family name="monospace">` |
+| `--include-italic` / `--no-italic` | 开启 | 自动挂载独立斜体文件，或对含 `ital`/`slnt` 轴的英数/等宽 VF 派生真斜体 |
 | `--digits-include-punct` | `false` | 独立数字字体是否同时接管 `. , : % + -` 等数字常用符号 |
 | `--prefer-vf` | `false`（CI 默认 `true`） | 当目录内同时存在静态字重和可变字体时，优先使用可变字体（静态模式下按命名实例映射坐标） |
 | `--output-vf` | `false`（CI 随 `prefer_vf` 默认开启） | 开启通用分层挂载并改写 `fonts.xml`：支持全 VF、VF+静态混搭（如霞鹜文楷 + SN Pro）及 OTF+TTF 混搭，静态层按实际字重去重输出；取消勾选则输出传统静态 `100.ttf`–`900.ttf`（供 WebUI 符号上色使用） |

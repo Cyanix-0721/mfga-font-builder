@@ -23,6 +23,7 @@ from font_ops import (
     TARGET_WEIGHTS,
     build_cjk_fallback_font,
     build_layered_fonts,
+    build_mono_layer,
     build_weight_fonts,
     compute_auto_scale_factor,
     parse_metrics_adjust_spec,
@@ -185,14 +186,19 @@ def resolve_effective_role_axes(
         **role_scoped_axes.get("digits", {}),
         **explicit_role_axes.get("digits", {}),
     }
-    return {"cjk": cjk_axes, "latin": latin_axes, "digits": digits_axes}
+    mono_axes = {
+        **global_axes,
+        **role_scoped_axes.get("mono", {}),
+        **explicit_role_axes.get("mono", {}),
+    }
+    return {"cjk": cjk_axes, "latin": latin_axes, "digits": digits_axes, "mono": mono_axes}
 
 
 def format_applied_axes_summary(
     per_role_applied: Dict[str, Dict[str, float]],
 ) -> Optional[str]:
     """Summarize actually applied custom non-wght VF axes concisely for descriptions and previews."""
-    role_order = ("cjk", "latin", "digits")
+    role_order = ("cjk", "latin", "digits", "mono")
     tag_vals: Dict[str, List[Tuple[str, float]]] = {}
     for role in role_order:
         for tag, val in (per_role_applied.get(role) or {}).items():
@@ -241,6 +247,7 @@ def build_module_description(
     custom_description: Optional[str] = None,
     axes_summary: Optional[str] = None,
     metrics_summary: Optional[str] = None,
+    mono_label: Optional[str] = None,
 ) -> str:
     """Build a concise single-line module.prop description summarizing the active font combo."""
     if custom_description is not None:
@@ -271,6 +278,8 @@ def build_module_description(
         lat_dig_part = "Latin/Digits: Upstream"
 
     segments = [f"[{mode_tag}] {cjk_part}", lat_dig_part]
+    if mono_label:
+        segments.append(f"Mono: {mono_label}")
     if axes_summary:
         segments.append(f"Axes: {axes_summary}")
     if metrics_summary:
@@ -423,6 +432,29 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         "--digits-axes",
         default=None,
         help="Custom non-wght VF axes override for Digits role (e.g. 'ROND=0').",
+    )
+    parser.add_argument(
+        "--mono",
+        default="keep",
+        help="Optional standalone monospace font for <family name='monospace'>: 'keep', preset (e.g. 'maple-mono', 'jetbrains-mono'), 'local' (fonts/mono), path, or URL.",
+    )
+    parser.add_argument(
+        "--mono-axes",
+        default=None,
+        help="Custom non-wght VF axes override for Mono role.",
+    )
+    parser.add_argument(
+        "--include-italic",
+        dest="include_italic",
+        action="store_true",
+        default=True,
+        help="Mount true italic fonts (or derive from ital/slnt VF axes on Latin/Digits/Mono) in layered mode (default: enabled).",
+    )
+    parser.add_argument(
+        "--no-italic",
+        dest="include_italic",
+        action="store_false",
+        help="Do not include or derive italic font faces.",
     )
     parser.add_argument(
         "--metrics-adjust",
@@ -593,6 +625,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         "cjk": parse_vf_axes_spec(args.cjk_axes),
         "latin": parse_vf_axes_spec(args.latin_axes),
         "digits": parse_vf_axes_spec(args.digits_axes),
+        "mono": parse_vf_axes_spec(args.mono_axes),
     }
     role_axes = resolve_effective_role_axes(
         global_axes,
@@ -602,6 +635,16 @@ def main(argv: Optional[list[str]] = None) -> int:
         dig_follow,
     )
     applied_axes_by_role: Dict[str, Dict[str, float]] = {}
+
+    mono_path, _mono_vf_hint = resolve_font_source_path(
+        "mono",
+        args.mono,
+        presets,
+        work_dir,
+        resolution_log=preset_resolutions,
+        release_cache=release_cache,
+    )
+    mono_label = format_source_label(args.mono, presets, mono_path)
 
     metrics_cfg = parse_metrics_adjust_spec(args.metrics_adjust)
     lat_scale_spec = parse_scale_value(args.latin_scale) if args.latin_scale is not None else metrics_cfg.get("latin_scale")
@@ -636,6 +679,27 @@ def main(argv: Optional[list[str]] = None) -> int:
     fallback_font_path: Optional[Path] = None
     fb_input: Optional[Path] = None
 
+    mono_built_layer: Optional[Dict[str, object]] = None
+    mono_report: Dict[str, object] = {}
+    if mono_path is not None:
+        mono_spec, mono_role_meta = resolve_role_layer(
+            "mono",
+            mono_path,
+            work_dir,
+            custom_axes=role_axes["mono"] or None,
+            include_italic=args.include_italic,
+        )
+        role_reports["mono"] = mono_role_meta
+        mono_built_layer, mono_report = build_mono_layer(
+            out_dir=built_fonts_dir,
+            mono_layer=mono_spec,
+            strip_pua=not args.keep_pua,
+        )
+        if mono_report.get("custom_axes_applied"):
+            applied_axes_by_role["mono"] = dict(mono_report["custom_axes_applied"])
+    else:
+        role_reports["mono"] = {"mode": "keep-upstream"}
+
     cjk_label = format_source_label(args.cjk, presets, cjk_path)
     latin_label = cjk_label if lat_follow == "follow-cjk" else format_source_label(args.latin, presets, lat_path)
     if dig_follow == "follow-latin":
@@ -655,7 +719,11 @@ def main(argv: Optional[list[str]] = None) -> int:
 
         if cjk_path is not None:
             cjk_layer_spec, role_reports["cjk"] = resolve_role_layer(
-                "cjk", cjk_path, work_dir, custom_axes=role_axes["cjk"] or None
+                "cjk",
+                cjk_path,
+                work_dir,
+                custom_axes=role_axes["cjk"] or None,
+                include_italic=args.include_italic,
             )
         else:
             role_reports["cjk"] = {"mode": "keep-upstream"}
@@ -677,7 +745,11 @@ def main(argv: Optional[list[str]] = None) -> int:
             role_reports["latin"] = {"mode": "follow-cjk", **({"custom_axes": dict(role_axes["latin"])} if role_axes["latin"] != role_axes["cjk"] and role_axes["latin"] else {})}
         elif lat_path is not None:
             lat_layer_spec, role_reports["latin"] = resolve_role_layer(
-                "latin", lat_path, work_dir, custom_axes=role_axes["latin"] or None
+                "latin",
+                lat_path,
+                work_dir,
+                custom_axes=role_axes["latin"] or None,
+                include_italic=args.include_italic,
             )
             lat_layer_spec = {
                 **lat_layer_spec,
@@ -719,7 +791,11 @@ def main(argv: Optional[list[str]] = None) -> int:
             role_reports["digits"] = {"mode": "follow-cjk", **({"custom_axes": dict(role_axes["digits"])} if role_axes["digits"] != role_axes["cjk"] and role_axes["digits"] else {})}
         elif dig_path is not None:
             dig_layer_spec, role_reports["digits"] = resolve_role_layer(
-                "digits", dig_path, work_dir, custom_axes=role_axes["digits"] or None
+                "digits",
+                dig_path,
+                work_dir,
+                custom_axes=role_axes["digits"] or None,
+                include_italic=args.include_italic,
             )
             dig_layer_spec = {
                 **dig_layer_spec,
@@ -848,6 +924,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             custom_description=args.module_description,
             axes_summary=axes_summary,
             metrics_summary=metrics_summary,
+            mono_label=mono_label,
         )
         out_zip_name = build_output_zip_name(resolved_module_name)
         out_zip_path = output_dir / out_zip_name
@@ -862,6 +939,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             fallback_filename=fallback_font_path.name if fallback_font_path is not None else "CustomCJK-Fallback.ttf",
             replace_cjk=cjk_layer_spec is not None,
             module_description=resolved_module_description,
+            mono_layer=mono_built_layer,
         )
     else:
         build_mode = "static-weights"
@@ -1020,6 +1098,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             custom_description=args.module_description,
             axes_summary=axes_summary,
             metrics_summary=metrics_summary,
+            mono_label=mono_label,
         )
         out_zip_name = build_output_zip_name(resolved_module_name)
         out_zip_path = output_dir / out_zip_name
@@ -1034,6 +1113,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             fallback_font=fallback_font_path,
             fallback_filename=fallback_font_path.name if fallback_font_path is not None else "CustomCJK-Fallback.ttf",
             module_description=resolved_module_description,
+            mono_layer=mono_built_layer,
         )
 
     if args.no_preview:
@@ -1056,6 +1136,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                     "cjk": args.cjk,
                     "latin": args.latin,
                     "digits": args.digits,
+                    "mono": mono_label or "keep",
                     "cjk_fallback": args.cjk_fallback or "none",
                     "vf_axes": axes_summary or "",
                     "metrics": metrics_summary or "",
@@ -1068,6 +1149,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                 ),
                 fallback_font=fallback_font_path,
                 extra_fallback_fonts=extra_preview_fallbacks,
+                mono_layer=mono_built_layer,
             )
         except Exception as exc:
             logger.warning("Preview image generation failed (%s); continuing.", exc)
@@ -1089,11 +1171,15 @@ def main(argv: Optional[list[str]] = None) -> int:
             "cjk_axes": args.cjk_axes,
             "latin_axes": args.latin_axes,
             "digits_axes": args.digits_axes,
+            "mono": args.mono,
+            "mono_axes": args.mono_axes,
+            "include_italic": args.include_italic,
             "align_metrics": args.align_metrics,
             "metrics_adjust": args.metrics_adjust,
         },
         "vf_axes_applied": applied_axes_by_role,
         "metrics": metrics_report,
+        "monospace": mono_report,
         "roles": role_reports,
         "preset_resolutions": preset_resolutions,
         "font_build": font_report,
