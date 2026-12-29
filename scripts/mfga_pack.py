@@ -7,6 +7,7 @@ import logging
 import os
 import re
 import shutil
+import time
 import xml.etree.ElementTree as ET
 import zipfile
 from pathlib import Path
@@ -32,8 +33,17 @@ UPSTREAM_UPDATE_JSON = (
 )
 
 
-def download_file(url: str, dest: Path, timeout: int = 120) -> Path:
-    """Download a file via HTTP/HTTPS with streaming and GitHub token support if present."""
+RETRYABLE_HTTP_STATUSES = frozenset({408, 429, 500, 502, 503, 504})
+
+
+def download_file(
+    url: str,
+    dest: Path,
+    timeout: int = 120,
+    max_retries: int = 3,
+    backoff_seconds: float = 2.0,
+) -> Path:
+    """Download a file via HTTP/HTTPS with streaming, transient-error retries, and atomic write."""
     dest.parent.mkdir(parents=True, exist_ok=True)
     headers = {"User-Agent": "mfga-font-builder/1.0"}
     gh_token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
@@ -41,14 +51,68 @@ def download_file(url: str, dest: Path, timeout: int = 120) -> Path:
     if gh_token and host == "api.github.com":
         headers["Authorization"] = f"Bearer {gh_token}"
 
-    logger.info("Downloading %s -> %s", url, dest)
-    with requests.get(url, headers=headers, stream=True, timeout=timeout) as resp:
-        resp.raise_for_status()
-        with open(dest, "wb") as f:
-            for chunk in resp.iter_content(chunk_size=1024 * 256):
-                if chunk:
-                    f.write(chunk)
-    return dest
+    tmp_dest = dest.with_name(f"{dest.name}.part")
+    total_attempts = max(1, max_retries + 1)
+
+    for attempt in range(1, total_attempts + 1):
+        try:
+            if attempt == 1:
+                logger.info("Downloading %s -> %s", url, dest)
+            else:
+                logger.warning(
+                    "Retrying download (%d/%d) %s -> %s",
+                    attempt,
+                    total_attempts,
+                    url,
+                    dest,
+                )
+            bytes_written = 0
+            with requests.get(url, headers=headers, stream=True, timeout=timeout) as resp:
+                resp.raise_for_status()
+                with open(tmp_dest, "wb") as f:
+                    for chunk in resp.iter_content(chunk_size=1024 * 256):
+                        if chunk:
+                            f.write(chunk)
+                            bytes_written += len(chunk)
+                resp_headers = getattr(resp, "headers", None)
+                raw_len = resp_headers.get("Content-Length") if hasattr(resp_headers, "get") else None
+                content_encoding = resp_headers.get("Content-Encoding") if hasattr(resp_headers, "get") else None
+                expected_len = (
+                    int(raw_len)
+                    if isinstance(raw_len, (str, int)) and str(raw_len).isdigit()
+                    else None
+                )
+                has_encoding = isinstance(content_encoding, str) and bool(content_encoding.strip())
+                if expected_len is not None and not has_encoding and bytes_written < expected_len:
+                    raise requests.exceptions.ChunkedEncodingError(
+                        f"Incomplete download for {url}: got {bytes_written} of {expected_len} bytes"
+                    )
+            tmp_dest.replace(dest)
+            return dest
+        except (
+            requests.exceptions.ChunkedEncodingError,
+            requests.exceptions.ConnectionError,
+            requests.exceptions.Timeout,
+            requests.exceptions.HTTPError,
+        ) as exc:
+            if tmp_dest.exists():
+                tmp_dest.unlink()
+            retryable = True
+            if isinstance(exc, requests.exceptions.HTTPError):
+                status = exc.response.status_code if exc.response is not None else None
+                retryable = status in RETRYABLE_HTTP_STATUSES
+            if not retryable or attempt >= total_attempts:
+                raise
+            delay = backoff_seconds * (2 ** (attempt - 1))
+            logger.warning(
+                "Download failed (%s); retrying in %.1fs...",
+                exc,
+                delay,
+            )
+            if delay > 0:
+                time.sleep(delay)
+
+    raise RuntimeError(f"Download failed unexpectedly for {url}")
 
 
 def resolve_mfga_download_url(mode: str) -> Tuple[str, str]:

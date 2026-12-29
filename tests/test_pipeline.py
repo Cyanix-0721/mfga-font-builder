@@ -13,6 +13,8 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+import requests
+
 from fontTools.fontBuilder import FontBuilder
 from fontTools.pens.ttGlyphPen import TTGlyphPen
 from fontTools.ttLib import TTFont
@@ -180,6 +182,107 @@ class TestDownloadAndWorkflow(unittest.TestCase):
             build_cli.build_output_zip_name("MFGA MiSans L3 + Google Sans Flex"),
             "MFGA-MiSans-L3-Google-Sans-Flex.zip",
         )
+
+    def test_download_file_retries_on_transient_chunked_error(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            dest = Path(td) / "font.zip"
+
+            def _flaky_chunks():
+                yield b"partial"
+                raise requests.exceptions.ChunkedEncodingError("IncompleteRead")
+
+            resp1 = MagicMock()
+            resp1.__enter__.return_value = resp1
+            resp1.__exit__.return_value = False
+            resp1.headers = {}
+            resp1.iter_content.return_value = _flaky_chunks()
+
+            resp2 = MagicMock()
+            resp2.__enter__.return_value = resp2
+            resp2.__exit__.return_value = False
+            resp2.headers = {"Content-Length": str(len(b"complete-payload"))}
+            resp2.iter_content.return_value = [b"complete-payload"]
+
+            with patch.object(mfga_pack.requests, "get", side_effect=[resp1, resp2]) as mock_get:
+                mfga_pack.download_file(
+                    "https://example.com/font.zip",
+                    dest,
+                    max_retries=2,
+                    backoff_seconds=0,
+                )
+
+            self.assertEqual(mock_get.call_count, 2)
+            self.assertEqual(dest.read_bytes(), b"complete-payload")
+            self.assertFalse(dest.with_name(f"{dest.name}.part").exists())
+
+    def test_download_file_retries_on_503_and_fails_fast_on_404(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            dest_503 = Path(td) / "retry503.zip"
+            err_503 = requests.exceptions.HTTPError("503 Service Unavailable")
+            err_503.response = MagicMock(status_code=503)
+
+            resp_503 = MagicMock()
+            resp_503.__enter__.return_value = resp_503
+            resp_503.__exit__.return_value = False
+            resp_503.raise_for_status.side_effect = err_503
+
+            resp_ok = MagicMock()
+            resp_ok.__enter__.return_value = resp_ok
+            resp_ok.__exit__.return_value = False
+            resp_ok.headers = {}
+            resp_ok.iter_content.return_value = [b"ok"]
+
+            with patch.object(
+                mfga_pack.requests, "get", side_effect=[resp_503, resp_ok]
+            ) as mock_get:
+                mfga_pack.download_file(
+                    "https://example.com/retry503.zip",
+                    dest_503,
+                    max_retries=2,
+                    backoff_seconds=0,
+                )
+            self.assertEqual(mock_get.call_count, 2)
+            self.assertEqual(dest_503.read_bytes(), b"ok")
+
+            dest_404 = Path(td) / "missing404.zip"
+            err_404 = requests.exceptions.HTTPError("404 Not Found")
+            err_404.response = MagicMock(status_code=404)
+
+            resp_404 = MagicMock()
+            resp_404.__enter__.return_value = resp_404
+            resp_404.__exit__.return_value = False
+            resp_404.raise_for_status.side_effect = err_404
+
+            with patch.object(mfga_pack.requests, "get", return_value=resp_404) as mock_get_404:
+                with self.assertRaises(requests.exceptions.HTTPError):
+                    mfga_pack.download_file(
+                        "https://example.com/missing404.zip",
+                        dest_404,
+                        max_retries=2,
+                        backoff_seconds=0,
+                    )
+            self.assertEqual(mock_get_404.call_count, 1)
+            self.assertFalse(dest_404.exists())
+            self.assertFalse(dest_404.with_name(f"{dest_404.name}.part").exists())
+
+    def test_download_file_cleans_part_file_when_retries_exhausted(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            dest = Path(td) / "fail.zip"
+            with patch.object(
+                mfga_pack.requests,
+                "get",
+                side_effect=requests.exceptions.ConnectionError("reset"),
+            ) as mock_get:
+                with self.assertRaises(requests.exceptions.ConnectionError):
+                    mfga_pack.download_file(
+                        "https://example.com/fail.zip",
+                        dest,
+                        max_retries=2,
+                        backoff_seconds=0,
+                    )
+            self.assertEqual(mock_get.call_count, 3)
+            self.assertFalse(dest.exists())
+            self.assertFalse(dest.with_name(f"{dest.name}.part").exists())
 
 
 class TestCjkFallback(unittest.TestCase):
